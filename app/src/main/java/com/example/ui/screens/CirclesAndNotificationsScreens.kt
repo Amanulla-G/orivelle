@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Group
@@ -65,11 +66,13 @@ fun CirclesScreen(
     onCreateCircle: (name: String, desc: String) -> Unit,
     onAddMember: (LifeCircle, memberUid: String, memberLabel: String) -> Unit,
     onRevokeMember: (LifeCircle, index: Int) -> Unit,
+    onLeaveCircle: (LifeCircle) -> Unit,
     onAddCircleItem: (LifeCircle, title: String, assignedTo: String) -> Unit,
     onToggleCircleItem: (String, CircleItem) -> Unit
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
     var showInviteDialog by remember { mutableStateOf(false) }
+    var showLeaveConfirm by remember { mutableStateOf<LifeCircle?>(null) }
     var newItemTitle by remember { mutableStateOf("") }
     var newItemAssignee by remember { mutableStateOf("") }
 
@@ -170,6 +173,12 @@ fun CirclesScreen(
                                     Icon(Icons.Filled.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text("Add Member")
+                                }
+                            } else {
+                                OutlinedButton(onClick = { showLeaveConfirm = activeCircle }) {
+                                    Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Leave Circle")
                                 }
                             }
                         }
@@ -323,6 +332,24 @@ fun CirclesScreen(
             dismissButton = { TextButton(onClick = { showInviteDialog = false }) { Text("Cancel") } }
         )
     }
+
+    if (showLeaveConfirm != null) {
+        val circle = showLeaveConfirm!!
+        AlertDialog(
+            onDismissRequest = { showLeaveConfirm = null },
+            title = { Text("Leave ${circle.name}?") },
+            text = { Text("You will lose access to shared tasks inside this Life Circle until invited again.") },
+            confirmButton = {
+                Button(onClick = {
+                    onLeaveCircle(circle)
+                    showLeaveConfirm = null
+                }) { Text("Leave") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLeaveConfirm = null }) { Text("Cancel") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -330,10 +357,24 @@ fun NotificationsScreen(
     notifications: List<AppNotification>,
     timeZoneId: String,
     onMarkRead: (String) -> Unit,
+    onMarkAllRead: () -> Unit,
     onBack: () -> Unit
 ) {
+    val hasUnread = notifications.any { !it.read }
     Scaffold(
-        topBar = { OrivelleSubpageTopBar(title = "Notifications", onBack = onBack) },
+        topBar = {
+            OrivelleSubpageTopBar(
+                title = "Notifications",
+                onBack = onBack,
+                actions = {
+                    if (hasUnread) {
+                        TextButton(onClick = onMarkAllRead) {
+                            Text("Mark all read")
+                        }
+                    }
+                }
+            )
+        },
         contentWindowInsets = WindowInsets.safeDrawing
     ) { padding ->
         LazyColumn(

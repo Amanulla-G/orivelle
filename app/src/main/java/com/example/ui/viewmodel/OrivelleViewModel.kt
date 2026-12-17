@@ -3,6 +3,7 @@ package com.example.ui.viewmodel
 import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.DateTimeUtils
@@ -10,6 +11,8 @@ import com.example.core.ExtractedFilePayload
 import com.example.core.LocalAppPreferences
 import com.example.core.NotificationHelper
 import com.example.core.PreferencesStore
+import com.example.core.ReauthResult
+import com.example.core.reauthenticateWithGoogle
 import com.example.data.model.ActionSuggestion
 import com.example.data.model.AiConversation
 import com.example.data.model.AiMessage
@@ -22,6 +25,7 @@ import com.example.data.model.LifeReminder
 import com.example.data.model.LifeTask
 import com.example.data.model.UiState
 import com.example.data.model.UserProfile
+import com.example.data.repository.AccountDeletionOutcome
 import com.example.data.repository.AiIntelligenceService
 import com.example.data.repository.DocumentIntelligenceResult
 import com.example.data.repository.OrivelleRepository
@@ -61,6 +65,13 @@ sealed interface CaptureProcessingState {
     data class Error(val message: String) : CaptureProcessingState
 }
 
+sealed interface DeleteAccountUiState {
+    data object Idle : DeleteAccountUiState
+    data object Deleting : DeleteAccountUiState
+    data object RequiresReauth : DeleteAccountUiState
+    data class Error(val message: String) : DeleteAccountUiState
+}
+
 data class SearchHit(
     val id: String,
     val title: String,
@@ -89,6 +100,85 @@ class OrivelleViewModel(
     companion object {
         private const val TAG = "OrivelleVM"
         private const val STOP_TIMEOUT_MS = 5000L
+
+        fun filterSearchHits(
+            query: String,
+            categoryFilter: String,
+            documents: List<LifeDocument>,
+            tasks: List<LifeTask>,
+            notes: List<LifeNote>,
+            reminders: List<LifeReminder>
+        ): List<SearchHit> {
+            val q = query.trim().lowercase()
+            val tokens = q.split(" ", ",", ".").filter { it.length >= 2 }
+            val hits = mutableListOf<SearchHit>()
+
+            documents.forEach { d ->
+                if (categoryFilter != "All" && !d.category.equals(categoryFilter, ignoreCase = true)) return@forEach
+                val hay = "${d.title} ${d.aiSummary} ${d.rawText} ${d.category} ${d.tags.joinToString(" ")}".lowercase()
+                if (q.isBlank() || tokens.any { hay.contains(it) } || hay.contains(q)) {
+                    hits.add(
+                        SearchHit(
+                            id = d.id,
+                            title = d.title,
+                            excerpt = d.aiSummary.ifBlank { d.rawText.take(140) },
+                            kind = "Document",
+                            category = d.category
+                        )
+                    )
+                }
+            }
+
+            tasks.forEach { t ->
+                if (categoryFilter != "All" && !t.category.equals(categoryFilter, ignoreCase = true)) return@forEach
+                val hay = "${t.title} ${t.description} ${t.category} ${t.dueDateLabel}".lowercase()
+                if (q.isBlank() || tokens.any { hay.contains(it) } || hay.contains(q)) {
+                    hits.add(
+                        SearchHit(
+                            id = t.id,
+                            title = t.title,
+                            excerpt = "${t.status.uppercase()} • ${t.dueDateLabel.ifBlank { t.description.take(100) }}",
+                            kind = "Task",
+                            category = t.category
+                        )
+                    )
+                }
+            }
+
+            notes.forEach { n ->
+                if (categoryFilter != "All" && !n.category.equals(categoryFilter, ignoreCase = true)) return@forEach
+                val hay = "${n.title} ${n.content} ${n.category}".lowercase()
+                if (q.isBlank() || tokens.any { hay.contains(it) } || hay.contains(q)) {
+                    hits.add(
+                        SearchHit(
+                            id = n.id,
+                            title = n.title,
+                            excerpt = n.content.take(140),
+                            kind = "Note",
+                            category = n.category
+                        )
+                    )
+                }
+            }
+
+            reminders.forEach { r ->
+                if (categoryFilter != "All" && !r.category.equals(categoryFilter, ignoreCase = true)) return@forEach
+                val hay = "${r.title} ${r.message} ${r.triggerDateLabel}".lowercase()
+                if (q.isBlank() || tokens.any { hay.contains(it) } || hay.contains(q)) {
+                    hits.add(
+                        SearchHit(
+                            id = r.id,
+                            title = r.title,
+                            excerpt = "Reminder • ${r.triggerDateLabel}",
+                            kind = "Reminder",
+                            category = r.category
+                        )
+                    )
+                }
+            }
+
+            return hits
+        }
     }
 
     private fun <T> Flow<T>.toUiStateFlow(initial: UiState<T> = UiState.Loading): StateFlow<UiState<T>> =
@@ -145,9 +235,21 @@ class OrivelleViewModel(
     private val _exportedJson = MutableStateFlow<String?>(null)
     val exportedJson: StateFlow<String?> = _exportedJson.asStateFlow()
 
+    private val _deleteAccountState = MutableStateFlow<DeleteAccountUiState>(DeleteAccountUiState.Idle)
+    val deleteAccountState: StateFlow<DeleteAccountUiState> = _deleteAccountState.asStateFlow()
+
     init {
         viewModelScope.launch {
             repo.ensureUserProfile(displayName = userDisplayName, email = userEmail)
+        }
+    }
+
+    fun retryEnsureProfile() {
+        viewModelScope.launch {
+            val res = repo.ensureUserProfile(displayName = userDisplayName, email = userEmail)
+            if (res.isFailure) {
+                _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to load profile"
+            }
         }
     }
 
@@ -161,6 +263,10 @@ class OrivelleViewModel(
 
     fun clearExportedJson() {
         _exportedJson.value = null
+    }
+
+    fun resetDeleteAccountState() {
+        _deleteAccountState.value = DeleteAccountUiState.Idle
     }
 
     // --- ONBOARDING & SETTINGS ---
@@ -260,6 +366,13 @@ class OrivelleViewModel(
             _captureState.value = CaptureProcessingState.Error("Please enter text or a valid URL to capture.")
             return
         }
+        if (trimmedUrl.isNotBlank() &&
+            !trimmedUrl.startsWith("http://", ignoreCase = true) &&
+            !trimmedUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            _captureState.value = CaptureProcessingState.Error("Please enter a valid web link starting with http:// or https://.")
+            return
+        }
         val existingDocs = (documentsState.value as? UiState.Success)?.data.orEmpty()
         val duplicate = existingDocs.firstOrNull { doc ->
             (title.isNotBlank() && doc.title.equals(title.trim(), ignoreCase = true)) ||
@@ -320,7 +433,11 @@ class OrivelleViewModel(
             _captureState.value = CaptureProcessingState.Processing("Saving to Life Vault...", 0.90f)
 
             val finalTitle = customTitle.trim().ifBlank { parsed.documentTitle }
-            val finalCategory = if (customCategory.isNotBlank() && customCategory != "Auto") customCategory else parsed.category
+            val finalCategory = if (customCategory.isNotBlank() && customCategory != "Auto") {
+                AiIntelligenceService.normalizeCategory(customCategory)
+            } else {
+                parsed.category
+            }
             val finalRawText = parsed.extractedText.ifBlank { combinedInput }
 
             val saveDocRes = repo.saveDocument(
@@ -380,7 +497,8 @@ class OrivelleViewModel(
                     context = context,
                     id = savedDocId.hashCode(),
                     title = "ORIVELLE: $finalTitle ready",
-                    body = "Review summary & ${suggestionModels.size} suggested action(s)."
+                    body = "Review summary & ${suggestionModels.size} suggested action(s).",
+                    targetRoute = NotificationHelper.ROUTE_PLANNER
                 )
             }
 
@@ -404,6 +522,29 @@ class OrivelleViewModel(
         }
     }
 
+    fun updateDocumentDetails(
+        docId: String,
+        title: String,
+        category: String,
+        summary: String,
+        tags: List<String>
+    ) {
+        viewModelScope.launch {
+            val res = repo.updateDocument(
+                docId = docId,
+                title = title,
+                category = category,
+                aiSummary = summary,
+                tags = tags
+            )
+            if (res.isSuccess) {
+                _snackbarMessage.value = "Document details updated"
+            } else {
+                _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to update document"
+            }
+        }
+    }
+
     fun deleteDocument(doc: LifeDocument) {
         viewModelScope.launch {
             val res = repo.deleteDocument(doc.id, doc.fileSizeBytes)
@@ -413,6 +554,7 @@ class OrivelleViewModel(
 
     // --- SUGGESTIONS APPROVAL (HUMAN-IN-THE-LOOP) ---
     fun approveSuggestion(
+        context: Context,
         suggestion: ActionSuggestion,
         editedTitle: String,
         editedDescription: String,
@@ -431,6 +573,19 @@ class OrivelleViewModel(
                 editedPriority = editedPriority
             )
             if (res.isSuccess) {
+                val remId = res.getOrNull()
+                if (!remId.isNullOrBlank()) {
+                    val notifyEnabled = (profileState.value as? UiState.Success)?.data?.notifyTaskReminders ?: true
+                    if (notifyEnabled) {
+                        NotificationHelper.scheduleReminder(
+                            context = context,
+                            reminderId = remId,
+                            title = editedTitle.trim().ifBlank { suggestion.title },
+                            body = editedDescription.ifBlank { "Approved ORIVELLE reminder" },
+                            triggerAtMillis = dueMillis ?: (System.currentTimeMillis() + 86_400_000L)
+                        )
+                    }
+                }
                 _snackbarMessage.value = "Approved and added to Life Planner"
             } else {
                 _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Approval failed"
@@ -526,6 +681,7 @@ class OrivelleViewModel(
     ) {
         val tz = (profileState.value as? UiState.Success)?.data?.timeZone ?: localPrefs.value.timeZone
         val label = DateTimeUtils.formatDateTime(triggerAtMillis, tz)
+        val notifyEnabled = (profileState.value as? UiState.Success)?.data?.notifyTaskReminders ?: true
         viewModelScope.launch {
             val res = repo.saveReminder(
                 LifeReminder(
@@ -539,17 +695,22 @@ class OrivelleViewModel(
                 )
             )
             if (res.isSuccess) {
+                val reminderId = res.getOrThrow()
                 repo.addNotification(
                     title = "Reminder scheduled: $title",
                     body = "Scheduled for $label",
-                    kind = "reminder"
+                    kind = "reminder",
+                    relatedId = reminderId
                 )
-                NotificationHelper.postLocalNotification(
-                    context = context,
-                    id = title.hashCode(),
-                    title = "Reminder set: $title",
-                    body = "Scheduled for $label"
-                )
+                if (notifyEnabled) {
+                    NotificationHelper.scheduleReminder(
+                        context = context,
+                        reminderId = reminderId,
+                        title = title,
+                        body = message.ifBlank { "Scheduled for $label" },
+                        triggerAtMillis = triggerAtMillis
+                    )
+                }
                 _snackbarMessage.value = "Reminder scheduled for $label"
             } else {
                 _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to set reminder"
@@ -557,14 +718,29 @@ class OrivelleViewModel(
         }
     }
 
-    fun toggleReminder(reminder: LifeReminder) {
+    fun toggleReminder(context: Context, reminder: LifeReminder) {
+        val nextEnabled = !reminder.enabled
         viewModelScope.launch {
-            repo.toggleReminder(reminder.id, !reminder.enabled)
+            val res = repo.toggleReminder(reminder.id, nextEnabled)
+            if (res.isSuccess) {
+                if (nextEnabled) {
+                    NotificationHelper.scheduleReminder(
+                        context = context,
+                        reminderId = reminder.id,
+                        title = reminder.title,
+                        body = reminder.message.ifBlank { "Scheduled for ${reminder.triggerDateLabel}" },
+                        triggerAtMillis = reminder.triggerAtMillis
+                    )
+                } else {
+                    NotificationHelper.cancelReminder(context, reminder.id)
+                }
+            }
         }
     }
 
-    fun deleteReminder(reminderId: String) {
+    fun deleteReminder(context: Context, reminderId: String) {
         viewModelScope.launch {
+            NotificationHelper.cancelReminder(context, reminderId)
             repo.deleteReminder(reminderId)
         }
     }
@@ -674,84 +850,28 @@ class OrivelleViewModel(
 
     // --- PERSONAL SEARCH ---
     fun runPersonalSearch(query: String, categoryFilter: String): List<SearchHit> {
-        val q = query.trim().lowercase()
-        val tokens = q.split(" ", ",", ".").filter { it.length >= 2 }
-        val hits = mutableListOf<SearchHit>()
-
-        val docs = (documentsState.value as? UiState.Success)?.data.orEmpty()
-        docs.forEach { d ->
-            if (categoryFilter != "All" && d.category != categoryFilter) return@forEach
-            val hay = "${d.title} ${d.aiSummary} ${d.rawText} ${d.category} ${d.tags.joinToString(" ")}".lowercase()
-            if (q.isBlank() || tokens.any { hay.contains(it) } || hay.contains(q)) {
-                hits.add(
-                    SearchHit(
-                        id = d.id,
-                        title = d.title,
-                        excerpt = d.aiSummary.ifBlank { d.rawText.take(140) },
-                        kind = "Document",
-                        category = d.category
-                    )
-                )
-            }
-        }
-
-        val tasks = (tasksState.value as? UiState.Success)?.data.orEmpty()
-        tasks.forEach { t ->
-            if (categoryFilter != "All" && t.category != categoryFilter) return@forEach
-            val hay = "${t.title} ${t.description} ${t.category} ${t.dueDateLabel}".lowercase()
-            if (q.isBlank() || tokens.any { hay.contains(it) } || hay.contains(q)) {
-                hits.add(
-                    SearchHit(
-                        id = t.id,
-                        title = t.title,
-                        excerpt = "${t.status.uppercase()} • ${t.dueDateLabel.ifBlank { t.description.take(100) }}",
-                        kind = "Task",
-                        category = t.category
-                    )
-                )
-            }
-        }
-
-        val notes = (notesState.value as? UiState.Success)?.data.orEmpty()
-        notes.forEach { n ->
-            if (categoryFilter != "All" && n.category != categoryFilter) return@forEach
-            val hay = "${n.title} ${n.content} ${n.category}".lowercase()
-            if (q.isBlank() || tokens.any { hay.contains(it) } || hay.contains(q)) {
-                hits.add(
-                    SearchHit(
-                        id = n.id,
-                        title = n.title,
-                        excerpt = n.content.take(140),
-                        kind = "Note",
-                        category = n.category
-                    )
-                )
-            }
-        }
-
-        val reminders = (remindersState.value as? UiState.Success)?.data.orEmpty()
-        reminders.forEach { r ->
-            if (categoryFilter != "All" && r.category != categoryFilter) return@forEach
-            val hay = "${r.title} ${r.message} ${r.triggerDateLabel}".lowercase()
-            if (q.isBlank() || tokens.any { hay.contains(it) } || hay.contains(q)) {
-                hits.add(
-                    SearchHit(
-                        id = r.id,
-                        title = r.title,
-                        excerpt = "Reminder • ${r.triggerDateLabel}",
-                        kind = "Reminder",
-                        category = r.category
-                    )
-                )
-            }
-        }
-
-        return hits
+        return filterSearchHits(
+            query = query,
+            categoryFilter = categoryFilter,
+            documents = (documentsState.value as? UiState.Success)?.data.orEmpty(),
+            tasks = (tasksState.value as? UiState.Success)?.data.orEmpty(),
+            notes = (notesState.value as? UiState.Success)?.data.orEmpty(),
+            reminders = (remindersState.value as? UiState.Success)?.data.orEmpty()
+        )
     }
 
     // --- NOTIFICATIONS ---
     fun markNotificationRead(notificationId: String) {
         viewModelScope.launch { repo.markNotificationRead(notificationId) }
+    }
+
+    fun markAllNotificationsRead(notifications: List<AppNotification>) {
+        val unreadIds = notifications.filter { !it.read && it.id.isNotBlank() }.map { it.id }
+        if (unreadIds.isEmpty()) return
+        viewModelScope.launch {
+            val res = repo.markAllNotificationsRead(unreadIds)
+            if (res.isSuccess) _snackbarMessage.value = "All notifications marked read"
+        }
     }
 
     // --- LIFE CIRCLES ---
@@ -784,6 +904,19 @@ class OrivelleViewModel(
         viewModelScope.launch {
             val res = repo.revokeCircleMember(circle, index)
             if (res.isSuccess) _snackbarMessage.value = "Member access revoked"
+            else _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Could not revoke member"
+        }
+    }
+
+    fun leaveCircle(circle: LifeCircle) {
+        viewModelScope.launch {
+            val res = repo.leaveCircle(circle)
+            if (res.isSuccess) {
+                _selectedCircleId.value = null
+                _snackbarMessage.value = "Left ${circle.name}"
+            } else {
+                _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to leave circle"
+            }
         }
     }
 
@@ -812,13 +945,54 @@ class OrivelleViewModel(
         }
     }
 
-    fun deleteAccount(onDeleted: () -> Unit) {
+    fun deleteAccount(context: Context, onDeleted: () -> Unit) {
+        if (_deleteAccountState.value is DeleteAccountUiState.Deleting) return
         viewModelScope.launch {
-            val res = repo.deleteAccountAndData()
-            if (res.isSuccess) {
-                onDeleted()
-            } else {
-                _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Account deletion failed"
+            _deleteAccountState.value = DeleteAccountUiState.Deleting
+            when (val outcome = repo.deleteAccountAndData(context)) {
+                is AccountDeletionOutcome.Success -> {
+                    _deleteAccountState.value = DeleteAccountUiState.Idle
+                    onDeleted()
+                }
+                is AccountDeletionOutcome.RequiresRecentLogin -> {
+                    _deleteAccountState.value = DeleteAccountUiState.RequiresReauth
+                }
+                is AccountDeletionOutcome.Failure -> {
+                    _deleteAccountState.value = DeleteAccountUiState.Error(outcome.message)
+                }
+            }
+        }
+    }
+
+    fun reauthenticateAndDeleteAccount(
+        context: Context,
+        credentialManager: CredentialManager,
+        onDeleted: () -> Unit
+    ) {
+        if (_deleteAccountState.value is DeleteAccountUiState.Deleting) return
+        viewModelScope.launch {
+            _deleteAccountState.value = DeleteAccountUiState.Deleting
+            when (val reauth = reauthenticateWithGoogle(context, credentialManager)) {
+                is ReauthResult.Success -> {
+                    when (val outcome = repo.deleteAccountAndData(context)) {
+                        is AccountDeletionOutcome.Success -> {
+                            _deleteAccountState.value = DeleteAccountUiState.Idle
+                            onDeleted()
+                        }
+                        is AccountDeletionOutcome.RequiresRecentLogin -> {
+                            _deleteAccountState.value = DeleteAccountUiState.RequiresReauth
+                        }
+                        is AccountDeletionOutcome.Failure -> {
+                            _deleteAccountState.value = DeleteAccountUiState.Error(outcome.message)
+                        }
+                    }
+                }
+                is ReauthResult.Cancelled -> {
+                    _deleteAccountState.value = DeleteAccountUiState.RequiresReauth
+                }
+                is ReauthResult.Error -> {
+                    _deleteAccountState.value = DeleteAccountUiState.Error(reauth.message)
+                }
             }
         }
     }

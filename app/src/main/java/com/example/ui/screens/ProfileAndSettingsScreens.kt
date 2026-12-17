@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,7 +19,9 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.Help
@@ -27,9 +31,11 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -51,6 +57,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
@@ -60,6 +67,7 @@ import com.example.data.model.UserProfile
 import com.example.ui.components.OrivelleCard
 import com.example.ui.components.OrivellePillBadge
 import com.example.ui.components.OrivelleSubpageTopBar
+import com.example.ui.viewmodel.DeleteAccountUiState
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -115,8 +123,9 @@ fun ProfileAndSettingsScreen(
                             modifier = Modifier.size(52.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
+                                val initial = profile?.displayName?.trim()?.take(1)?.uppercase()?.ifBlank { "O" } ?: "O"
                                 Text(
-                                    text = (profile?.displayName ?: "O").take(1).uppercase(),
+                                    text = initial,
                                     style = MaterialTheme.typography.titleLarge,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
@@ -343,10 +352,29 @@ fun PrivacyAndStorageScreen(
     onCopyMessage: (String) -> Unit,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val usedBytes = profile?.storageUsedBytes ?: 0L
     val freeQuotaBytes = 100L * 1024L * 1024L // 100 MB Free Tier Vault capacity
     val ratio = (usedBytes.toFloat() / freeQuotaBytes.toFloat()).coerceIn(0.02f, 1f)
+
+    val saveFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val json = exportedJson
+        if (uri != null && !json.isNullOrBlank()) {
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                } ?: error("Unable to write JSON file")
+            }.onSuccess {
+                onCopyMessage("Personal data JSON saved to device storage")
+                onClearExport()
+            }.onFailure { err ->
+                onCopyMessage(err.localizedMessage ?: "Failed to save JSON file")
+            }
+        }
+    }
 
     Scaffold(
         topBar = { OrivelleSubpageTopBar(title = "Privacy & Storage", onBack = onBack) },
@@ -403,11 +431,16 @@ fun PrivacyAndStorageScreen(
                 )
             },
             confirmButton = {
-                Button(onClick = {
-                    clipboard.setText(AnnotatedString(exportedJson))
-                    onCopyMessage("Full JSON export copied to clipboard")
-                    onClearExport()
-                }) { Text("Copy Full JSON") }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        saveFileLauncher.launch("orivelle_export_${System.currentTimeMillis()}.json")
+                    }) { Text("Save File") }
+                    Button(onClick = {
+                        clipboard.setText(AnnotatedString(exportedJson))
+                        onCopyMessage("Full JSON export copied to clipboard")
+                        onClearExport()
+                    }) { Text("Copy JSON") }
+                }
             },
             dismissButton = { TextButton(onClick = onClearExport) { Text("Close") } }
         )
@@ -454,10 +487,14 @@ fun HelpCenterScreen(onBack: () -> Unit) {
 
 @Composable
 fun AccountDeleteScreen(
+    deleteState: DeleteAccountUiState = DeleteAccountUiState.Idle,
     onConfirmDelete: () -> Unit,
+    onReauthAndDelete: () -> Unit = {},
     onBack: () -> Unit
 ) {
     var confirmText by remember { mutableStateOf("") }
+    val isDeleting = deleteState is DeleteAccountUiState.Deleting
+
     Scaffold(
         topBar = { OrivelleSubpageTopBar(title = "Delete Account", onBack = onBack) },
         contentWindowInsets = WindowInsets.safeDrawing
@@ -466,6 +503,7 @@ fun AccountDeleteScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .verticalScroll(rememberScrollState())
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
@@ -473,26 +511,90 @@ fun AccountDeleteScreen(
                 Text("Permanent Account Deletion", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.error)
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "This permanently deletes your Vault documents, tasks, reminders, notes, AI conversations, and profile. This action cannot be undone.",
+                    text = "This permanently deletes your Vault documents, tasks, reminders, notes, AI conversations, owned Life Circles, and Firebase Auth account. This action cannot be undone.",
                     style = MaterialTheme.typography.bodyMedium
                 )
             }
+
+            if (deleteState is DeleteAccountUiState.Error) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = deleteState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            }
+
+            if (deleteState is DeleteAccountUiState.RequiresReauth) {
+                OrivelleCard(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Filled.VerifiedUser,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Recent Google Sign-In Required",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "For security, Firebase requires a fresh Google verification before deleting your account. No data was erased yet—tap below to verify your Google account and finish deletion.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = onReauthAndDelete,
+                        enabled = !isDeleting,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("reauth_delete_button")
+                    ) {
+                        Text("Verify with Google & Delete Account")
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = confirmText,
                 onValueChange = { confirmText = it },
+                enabled = !isDeleting,
                 label = { Text("Type DELETE to confirm") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
+
             Button(
                 onClick = onConfirmDelete,
-                enabled = confirmText.trim().equals("DELETE", ignoreCase = true),
+                enabled = !isDeleting && confirmText.trim().equals("DELETE", ignoreCase = true),
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp)
+                    .testTag("confirm_delete_account_button")
             ) {
-                Text("Permanently Delete My Account")
+                if (isDeleting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        color = MaterialTheme.colorScheme.onError,
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text("Deleting Account & Data...")
+                } else {
+                    Text("Permanently Delete My Account")
+                }
             }
         }
     }

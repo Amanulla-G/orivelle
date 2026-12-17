@@ -63,4 +63,8 @@ class PreferencesStore(private val context: Context) {
             it[Keys.SHOW_RECENT_VAULT] = showRecentVault
         }
     }
+
+    suspend fun clearAll() {
+        context.orivelleDataStore.edit { it.clear() }
+    }
 }

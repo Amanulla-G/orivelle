@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import com.example.core.DateTimeUtils
@@ -22,8 +23,12 @@ import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import org.json.JSONException
 import org.json.JSONObject
 
 data class AiProposedAction(
@@ -54,6 +59,16 @@ class AiIntelligenceService {
         private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
         private const val PRIMARY_TIMEOUT_MS = 25_000L
         private const val FALLBACK_TIMEOUT_MS = 35_000L
+        private const val MIN_REQUEST_INTERVAL_MS = 1_500L
+        private const val MAX_CONTEXT_CHARS = 18_000
+
+        private val VALID_CATEGORIES = setOf(
+            "Education", "Work", "Finance", "Travel", "Personal", "Household", "Other"
+        )
+        private val VALID_ACTION_TYPES = setOf(
+            "task", "reminder", "calendar_event", "document_prep", "follow_up"
+        )
+        private val VALID_PRIORITIES = setOf("low", "medium", "high", "urgent")
 
         private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
         private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -61,7 +76,99 @@ class AiIntelligenceService {
             "unavailable", "overloaded", "high demand", "resource exhausted",
             "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded"
         )
+
+        fun normalizeCategory(raw: String): String {
+            val cleaned = raw.trim()
+            return VALID_CATEGORIES.firstOrNull { it.equals(cleaned, ignoreCase = true) }
+                ?: cleaned.take(40).ifBlank { "Personal" }
+        }
+
+        fun normalizeActionType(raw: String): String {
+            val cleaned = raw.trim().lowercase().replace("-", "_").replace(" ", "_")
+            return if (cleaned in VALID_ACTION_TYPES) cleaned else "task"
+        }
+
+        fun normalizePriority(raw: String): String {
+            val cleaned = raw.trim().lowercase()
+            return if (cleaned in VALID_PRIORITIES) cleaned else "medium"
+        }
+
+        fun parseDocumentIntelligenceJson(
+            jsonString: String,
+            titleHint: String,
+            rawTextFallback: String
+        ): DocumentIntelligenceResult {
+            val json = JSONObject(jsonString)
+            val datesArr = json.optJSONArray("important_dates")
+            val dates = buildList {
+                if (datesArr != null) {
+                    for (i in 0 until datesArr.length()) {
+                        val d = datesArr.optString(i).trim().take(60)
+                        if (d.isNotEmpty()) add(d)
+                    }
+                }
+            }.distinct().take(20)
+
+            val actionsArr = json.optJSONArray("possible_actions")
+            val actions = buildList {
+                if (actionsArr != null) {
+                    for (i in 0 until actionsArr.length()) {
+                        val obj = actionsArr.optJSONObject(i) ?: continue
+                        add(
+                            AiProposedAction(
+                                title = obj.optString("title", "Follow up").trim().ifBlank { "Follow up" }.take(160),
+                                description = obj.optString("description", "").trim().take(1000),
+                                actionType = normalizeActionType(obj.optString("action_type", "task")),
+                                proposedDateLabel = obj.optString("proposed_date", "").trim().take(60),
+                                priority = normalizePriority(obj.optString("priority", "medium")),
+                                confidence = obj.optDouble("confidence", 0.8).coerceIn(0.0, 1.0)
+                            )
+                        )
+                    }
+                }
+            }.take(12)
+
+            return DocumentIntelligenceResult(
+                documentTitle = json.optString("document_title", titleHint.ifBlank { "Captured Document" })
+                    .trim().ifBlank { "Captured Document" }.take(160),
+                category = normalizeCategory(json.optString("category", "Personal")),
+                summary = json.optString("summary", "").trim().take(4000),
+                language = json.optString("language", "en").trim().ifBlank { "en" }.take(20),
+                extractedText = json.optString("extracted_text", rawTextFallback).take(50000),
+                importantDates = dates,
+                possibleActions = actions,
+                confidence = json.optDouble("confidence", 0.85).coerceIn(0.0, 1.0),
+                verificationNote = json.optString("verification_note", "").trim().take(500)
+            )
+        }
+
+        fun rankRelevantDocuments(
+            query: String,
+            documents: List<LifeDocument>,
+            maxDocs: Int = 15
+        ): List<LifeDocument> {
+            val activeDocs = documents.filter { !it.archived }
+            val tokens = query.lowercase()
+                .split(" ", ",", ".", "?", "!")
+                .filter { it.length >= 2 }
+                .distinct()
+            if (tokens.isEmpty()) return activeDocs.take(maxDocs)
+
+            return activeDocs.sortedByDescending { doc ->
+                val hay = "${doc.title} ${doc.category} ${doc.aiSummary} ${doc.rawText} ${doc.tags.joinToString(" ")}".lowercase()
+                var score = 0
+                tokens.forEach { tok ->
+                    if (doc.title.lowercase().contains(tok)) score += 4
+                    if (hay.contains(tok)) score += 1
+                }
+                if (doc.favorite) score += 1
+                score
+            }.take(maxDocs)
+        }
     }
+
+    private val aiMutex = Mutex()
+    private var lastRequestAtMillis: Long = 0L
 
     private val documentSchema = Schema.obj(
         properties = mapOf(
@@ -117,7 +224,7 @@ class AiIntelligenceService {
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = documentSchema
-                maxOutputTokens = 4096
+                maxOutputTokens = 6144
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
                 }
@@ -181,22 +288,38 @@ class AiIntelligenceService {
         return false
     }
 
+    private suspend fun enforceCooldown() {
+        val elapsed = System.currentTimeMillis() - lastRequestAtMillis
+        if (elapsed in 0 until MIN_REQUEST_INTERVAL_MS) {
+            delay(MIN_REQUEST_INTERVAL_MS - elapsed)
+        }
+        lastRequestAtMillis = System.currentTimeMillis()
+    }
+
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
         block: suspend (GenerativeModel) -> T
     ): T {
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary model transient failure; falling back", e)
+        var lastError: Exception? = null
+        repeat(2) { attempt ->
+            try {
+                return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                lastError = e
+                Log.w(TAG, "Primary model timed out on attempt ${attempt + 1}", e)
+                return@repeat
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isTransientAiFailure(e)) throw e
+                lastError = e
+                Log.w(TAG, "Primary model transient failure on attempt ${attempt + 1}", e)
+                if (attempt == 0) delay(900L)
+            }
         }
+        Log.w(TAG, "Switching to fallback model $FALLBACK_MODEL", lastError)
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
 
@@ -205,8 +328,9 @@ class AiIntelligenceService {
         rawText: String,
         bitmaps: List<Bitmap>,
         preferredLanguageCode: String
-    ): Result<DocumentIntelligenceResult> {
+    ): Result<DocumentIntelligenceResult> = aiMutex.withLock {
         return try {
+            enforceCooldown()
             val langName = DateTimeUtils.languageDisplayName(preferredLanguageCode)
             val promptContent = content {
                 text(
@@ -233,60 +357,26 @@ class AiIntelligenceService {
             }
 
             if (jsonString.isBlank()) {
-                return Result.failure(IllegalStateException("AI model returned an empty response."))
+                return Result.failure(IllegalStateException("AI model returned an empty response. Please retry."))
             }
 
-            val json = JSONObject(jsonString)
-            val datesArr = json.optJSONArray("important_dates")
-            val dates = buildList {
-                if (datesArr != null) {
-                    for (i in 0 until datesArr.length()) {
-                        val d = datesArr.optString(i).trim()
-                        if (d.isNotEmpty()) add(d)
-                    }
-                }
-            }
-
-            val actionsArr = json.optJSONArray("possible_actions")
-            val actions = buildList {
-                if (actionsArr != null) {
-                    for (i in 0 until actionsArr.length()) {
-                        val obj = actionsArr.optJSONObject(i) ?: continue
-                        add(
-                            AiProposedAction(
-                                title = obj.optString("title", "Follow up").take(160),
-                                description = obj.optString("description", "").take(1000),
-                                actionType = obj.optString("action_type", "task"),
-                                proposedDateLabel = obj.optString("proposed_date", "").take(60),
-                                priority = obj.optString("priority", "medium"),
-                                confidence = obj.optDouble("confidence", 0.8).coerceIn(0.0, 1.0)
-                            )
-                        )
-                    }
-                }
-            }
-
-            Result.success(
-                DocumentIntelligenceResult(
-                    documentTitle = json.optString("document_title", titleHint.ifBlank { "Captured Document" }),
-                    category = json.optString("category", "Personal"),
-                    summary = json.optString("summary", ""),
-                    language = json.optString("language", "en"),
-                    extractedText = json.optString("extracted_text", rawText),
-                    importantDates = dates,
-                    possibleActions = actions,
-                    confidence = json.optDouble("confidence", 0.85).coerceIn(0.0, 1.0),
-                    verificationNote = json.optString("verification_note", "")
-                )
-            )
+            Result.success(parseDocumentIntelligenceJson(jsonString, titleHint, rawText))
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "AI document analysis timed out", e)
             Result.failure(Exception("AI analysis timed out. Please retry."))
+        } catch (e: JSONException) {
+            Log.e(TAG, "Malformed AI JSON response", e)
+            Result.failure(Exception("AI returned an incomplete response for this file. Please try again."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "AI document analysis failed", e)
-            Result.failure(e)
+            val msg = if (e.message?.contains("app check", ignoreCase = true) == true) {
+                "Security verification could not complete right now. Please reopen the app and try again."
+            } else {
+                e.localizedMessage ?: "AI analysis failed. Please try again."
+            }
+            Result.failure(Exception(msg))
         }
     }
 
@@ -299,27 +389,46 @@ class AiIntelligenceService {
         notes: List<LifeNote>,
         preferredLanguageCode: String,
         onToken: (String) -> Unit
-    ): Result<Pair<String, List<String>>> {
+    ): Result<Pair<String, List<String>>> = aiMutex.withLock {
         return try {
+            enforceCooldown()
             val langName = DateTimeUtils.languageDisplayName(preferredLanguageCode)
             val contextBuilder = StringBuilder()
-            contextBuilder.append("USER VAULT DOCUMENTS (${documents.size} total):\n")
-            documents.filter { !it.archived }.take(15).forEach { doc ->
+
+            val rankedDocs = rankRelevantDocuments(userQuery, documents, maxDocs = 15)
+            contextBuilder.append("USER VAULT DOCUMENTS (${documents.size} total, showing top ${rankedDocs.size} relevant):\n")
+            for (doc in rankedDocs) {
+                if (contextBuilder.length >= MAX_CONTEXT_CHARS) break
                 contextBuilder.append("- [Doc: ${doc.title}] (Category: ${doc.category}, Dates: ${doc.extractedDates.joinToString(", ")})\n")
                 if (doc.aiSummary.isNotBlank()) contextBuilder.append("  Summary: ${doc.aiSummary.take(400)}\n")
                 if (doc.rawText.isNotBlank()) contextBuilder.append("  Excerpt: ${doc.rawText.take(600)}\n")
             }
-            contextBuilder.append("\nUSER TASKS (${tasks.size}):\n")
-            tasks.take(20).forEach { t ->
-                contextBuilder.append("- [Task: ${t.title}] Status=${t.status}, Priority=${t.priority}, Due=${t.dueDateLabel.ifBlank { "None" }}\n")
+
+            if (contextBuilder.length < MAX_CONTEXT_CHARS) {
+                contextBuilder.append("\nUSER TASKS (${tasks.size}):\n")
+                tasks.take(20).forEach { t ->
+                    if (contextBuilder.length < MAX_CONTEXT_CHARS) {
+                        contextBuilder.append("- [Task: ${t.title}] Status=${t.status}, Priority=${t.priority}, Due=${t.dueDateLabel.ifBlank { "None" }}\n")
+                    }
+                }
             }
-            contextBuilder.append("\nUSER REMINDERS (${reminders.size}):\n")
-            reminders.take(15).forEach { r ->
-                contextBuilder.append("- [Reminder: ${r.title}] At=${r.triggerDateLabel}, Enabled=${r.enabled}\n")
+
+            if (contextBuilder.length < MAX_CONTEXT_CHARS) {
+                contextBuilder.append("\nUSER REMINDERS (${reminders.size}):\n")
+                reminders.take(15).forEach { r ->
+                    if (contextBuilder.length < MAX_CONTEXT_CHARS) {
+                        contextBuilder.append("- [Reminder: ${r.title}] At=${r.triggerDateLabel}, Enabled=${r.enabled}\n")
+                    }
+                }
             }
-            contextBuilder.append("\nUSER NOTES (${notes.size}):\n")
-            notes.take(10).forEach { n ->
-                contextBuilder.append("- [Note: ${n.title}] ${n.content.take(300)}\n")
+
+            if (contextBuilder.length < MAX_CONTEXT_CHARS) {
+                contextBuilder.append("\nUSER NOTES (${notes.size}):\n")
+                notes.take(10).forEach { n ->
+                    if (contextBuilder.length < MAX_CONTEXT_CHARS) {
+                        contextBuilder.append("- [Note: ${n.title}] ${n.content.take(300)}\n")
+                    }
+                }
             }
 
             val historyContent: List<Content> = historyPairs.takeLast(8).map { (role, text) ->
@@ -365,7 +474,7 @@ class AiIntelligenceService {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "AI Assistant failed", e)
-            Result.failure(e)
+            Result.failure(Exception(e.localizedMessage ?: "Assistant failed to respond. Please try again."))
         }
     }
 }

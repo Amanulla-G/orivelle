@@ -1,17 +1,23 @@
 package com.example.ui.navigation
 
 import android.annotation.SuppressLint
-import android.content.Intent
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Home
@@ -20,12 +26,14 @@ import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -39,6 +47,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -64,6 +73,8 @@ import com.example.core.signOutUser
 import com.example.data.model.UiState
 import com.example.data.repository.AiIntelligenceService
 import com.example.data.repository.OrivelleRepository
+import com.example.ui.components.OrivelleCard
+import com.example.ui.components.OrivelleEmptyState
 import com.example.ui.components.OrivelleLoadingState
 import com.example.ui.screens.AccountDeleteScreen
 import com.example.ui.screens.ActionsDashboardScreen
@@ -113,7 +124,9 @@ private val topNavItems = listOf(
 fun OrivelleApp(
     sharedIntentText: String? = null,
     sharedIntentUriString: String? = null,
-    onConsumeSharedIntent: () -> Unit = {}
+    notificationTargetRoute: String? = null,
+    onConsumeSharedIntent: () -> Unit = {},
+    onConsumeNotificationRoute: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val prefsStore = remember(context) { PreferencesStore(context.applicationContext) }
@@ -145,7 +158,9 @@ fun OrivelleApp(
                     userDisplayName = user.displayName.orEmpty(),
                     sharedIntentText = sharedIntentText,
                     sharedIntentUriString = sharedIntentUriString,
-                    onConsumeSharedIntent = onConsumeSharedIntent
+                    notificationTargetRoute = notificationTargetRoute,
+                    onConsumeSharedIntent = onConsumeSharedIntent,
+                    onConsumeNotificationRoute = onConsumeNotificationRoute
                 )
             }
         }
@@ -160,7 +175,9 @@ private fun AuthenticatedOrivelleShell(
     userDisplayName: String,
     sharedIntentText: String?,
     sharedIntentUriString: String?,
-    onConsumeSharedIntent: () -> Unit
+    notificationTargetRoute: String?,
+    onConsumeSharedIntent: () -> Unit,
+    onConsumeNotificationRoute: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -202,6 +219,7 @@ private fun AuthenticatedOrivelleShell(
     val chatState by vm.chatState.collectAsStateWithLifecycle()
     val snackbarMessage by vm.snackbarMessage.collectAsStateWithLifecycle()
     val exportedJson by vm.exportedJson.collectAsStateWithLifecycle()
+    val deleteAccountState by vm.deleteAccountState.collectAsStateWithLifecycle()
 
     val profile = (profileState as? UiState.Success)?.data
     val docs = (docsState as? UiState.Success)?.data.orEmpty()
@@ -221,6 +239,9 @@ private fun AuthenticatedOrivelleShell(
     val currentRoute = navBackStackEntry?.destination?.route
     val snackbarHostState = remember { SnackbarHostState() }
     var pendingAiPrompt by remember { mutableStateOf<String?>(null) }
+    var showOnboardingPermissions by remember { mutableStateOf(false) }
+
+    val isMainShellReady = profileState is UiState.Success && (profile?.onboardingDone == true)
 
     LaunchedEffect(snackbarMessage) {
         val msg = snackbarMessage
@@ -230,17 +251,22 @@ private fun AuthenticatedOrivelleShell(
         }
     }
 
-    LaunchedEffect(sharedIntentText, sharedIntentUriString) {
+    LaunchedEffect(sharedIntentText, sharedIntentUriString, isMainShellReady) {
+        if (!isMainShellReady) return@LaunchedEffect
         if (!sharedIntentText.isNullOrBlank()) {
             vm.stageManualOrUrlCapture("Shared Item", sharedIntentText, "", "text")
             onConsumeSharedIntent()
-            navController.navigate(OrivelleRoutes.CAPTURE)
+            navController.navigate(OrivelleRoutes.CAPTURE) {
+                launchSingleTop = true
+            }
         } else if (!sharedIntentUriString.isNullOrBlank()) {
             val uri = android.net.Uri.parse(sharedIntentUriString)
             val res = PdfAndFileExtractor.readUriMetadataAndExtract(context, uri)
             if (res.isSuccess) {
                 vm.stageExtractedPayload(res.getOrThrow(), sharedIntentUriString)
-                navController.navigate(OrivelleRoutes.CAPTURE)
+                navController.navigate(OrivelleRoutes.CAPTURE) {
+                    launchSingleTop = true
+                }
             } else {
                 vm.showMessage(res.exceptionOrNull()?.localizedMessage ?: "Unsupported shared file")
             }
@@ -248,26 +274,79 @@ private fun AuthenticatedOrivelleShell(
         }
     }
 
-    val isTopLevelRoute = topNavItems.any { it.route == currentRoute }
-
-    if (profileState is UiState.Loading) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            OrivelleLoadingState("Preparing your ORIVELLE workspace...")
+    LaunchedEffect(notificationTargetRoute, isMainShellReady) {
+        if (!isMainShellReady) return@LaunchedEffect
+        val target = notificationTargetRoute
+        if (!target.isNullOrBlank()) {
+            onConsumeNotificationRoute()
+            navController.navigate(target) {
+                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
         }
-        return
     }
 
-    if (profile != null && !profile.onboardingDone && currentRoute != OrivelleRoutes.PERMISSIONS) {
-        OnboardingScreen(
-            profile = profile,
-            initialName = userDisplayName,
-            onComplete = { name, phone, lang, tz ->
-                vm.completeOnboarding(name, phone, lang, tz)
-            },
-            onOpenPermissions = { navController.navigate(OrivelleRoutes.PERMISSIONS) }
-        )
-        return
+    when (profileState) {
+        is UiState.Loading -> {
+            Box(modifier = Modifier.fillMaxSize()) {
+                OrivelleLoadingState("Preparing your ORIVELLE workspace...")
+            }
+            return
+        }
+        is UiState.Error -> {
+            val errMsg = (profileState as UiState.Error).message
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                OrivelleCard {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        OrivelleEmptyState(
+                            icon = Icons.Filled.CloudOff,
+                            title = "Workspace Sync Unavailable",
+                            subtitle = errMsg
+                        )
+                        Button(
+                            onClick = { vm.retryEnsureProfile() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Retry Sync") }
+                        OutlinedButton(
+                            onClick = { signOutUser(context, credentialManager, scope) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Sign Out") }
+                    }
+                }
+            }
+            return
+        }
+        is UiState.Success -> {
+            if (profile != null && !profile.onboardingDone) {
+                if (showOnboardingPermissions) {
+                    BackHandler { showOnboardingPermissions = false }
+                    PermissionsScreen(onBack = { showOnboardingPermissions = false })
+                } else {
+                    OnboardingScreen(
+                        profile = profile,
+                        initialName = userDisplayName,
+                        onComplete = { name, phone, lang, tz ->
+                            vm.completeOnboarding(name, phone, lang, tz)
+                        },
+                        onOpenPermissions = { showOnboardingPermissions = true }
+                    )
+                }
+                return
+            }
+        }
     }
+
+    val isTopLevelRoute = topNavItems.any { it.route == currentRoute }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 600.dp
@@ -400,8 +479,8 @@ private fun AuthenticatedOrivelleShell(
                             onCreateReminder = { navController.navigate(OrivelleRoutes.REMINDER_CREATE) },
                             onOpenTask = { id -> navController.navigate(OrivelleRoutes.taskDetail(id)) },
                             onToggleTaskStatus = { t, st -> vm.updateTaskStatus(t, st) },
-                            onToggleReminder = { vm.toggleReminder(it) },
-                            onDeleteReminder = { vm.deleteReminder(it) },
+                            onToggleReminder = { vm.toggleReminder(context, it) },
+                            onDeleteReminder = { vm.deleteReminder(context, it) },
                             onOpenNotes = { navController.navigate(OrivelleRoutes.NOTES) }
                         )
                     }
@@ -430,6 +509,7 @@ private fun AuthenticatedOrivelleShell(
                             onCreateCircle = { name, desc -> vm.createCircle(name, desc) },
                             onAddMember = { c, uid, lbl -> vm.addMemberToCircle(c, uid, lbl) },
                             onRevokeMember = { c, idx -> vm.revokeCircleMember(c, idx) },
+                            onLeaveCircle = { c -> vm.leaveCircle(c) },
                             onAddCircleItem = { c, title, assignee -> vm.addCircleItem(c, title, assignee) },
                             onToggleCircleItem = { cid, item -> vm.toggleCircleItem(cid, item) }
                         )
@@ -443,7 +523,7 @@ private fun AuthenticatedOrivelleShell(
                             onStageManual = { title, text, url, type -> vm.stageManualOrUrlCapture(title, text, url, type) },
                             onProcessWithAi = { title, cat -> vm.processStagedCaptureWithAi(context, title, cat) },
                             onResetCapture = { vm.resetCapture() },
-                            onApproveSuggestion = { s, t, d, dl, p -> vm.approveSuggestion(s, t, d, dl, p) },
+                            onApproveSuggestion = { s, t, d, dl, p -> vm.approveSuggestion(context, s, t, d, dl, p) },
                             onRejectSuggestion = { vm.rejectSuggestion(it) },
                             onSaveSuggestionForLater = { vm.saveSuggestionForLater(it) },
                             onOpenDocument = { id -> navController.navigate(OrivelleRoutes.documentDetail(id)) },
@@ -455,7 +535,7 @@ private fun AuthenticatedOrivelleShell(
                     composable(OrivelleRoutes.ACTIONS_DASHBOARD) {
                         ActionsDashboardScreen(
                             suggestions = suggestions,
-                            onApprove = { s, t, d, dl, p -> vm.approveSuggestion(s, t, d, dl, p) },
+                            onApprove = { s, t, d, dl, p -> vm.approveSuggestion(context, s, t, d, dl, p) },
                             onReject = { vm.rejectSuggestion(it) },
                             onSaveForLater = { vm.saveSuggestionForLater(it) },
                             onOpenDocument = { id -> navController.navigate(OrivelleRoutes.documentDetail(id)) },
@@ -474,6 +554,10 @@ private fun AuthenticatedOrivelleShell(
                             timeZoneId = activeTimeZone,
                             onToggleFavorite = { vm.toggleDocumentFavorite(it) },
                             onToggleArchive = { vm.toggleDocumentArchive(it) },
+                            onEditDocument = { id, title, cat, summary, tags ->
+                                vm.updateDocumentDetails(id, title, cat, summary, tags)
+                            },
+                            onExportMessage = { vm.showMessage(it) },
                             onDelete = { vm.deleteDocument(it) },
                             onAskAiAboutDoc = { prompt ->
                                 pendingAiPrompt = prompt
@@ -541,7 +625,10 @@ private fun AuthenticatedOrivelleShell(
 
                     composable(OrivelleRoutes.SEARCH) {
                         PersonalSearchScreen(
-                            onSearch = { q, cat -> vm.runPersonalSearch(q, cat) },
+                            documents = docs,
+                            tasks = tasks,
+                            notes = notes,
+                            reminders = reminders,
                             onHitClick = { hit ->
                                 when (hit.kind) {
                                     "Document" -> navController.navigate(OrivelleRoutes.documentDetail(hit.id))
@@ -559,6 +646,7 @@ private fun AuthenticatedOrivelleShell(
                             notifications = notifications,
                             timeZoneId = activeTimeZone,
                             onMarkRead = { vm.markNotificationRead(it) },
+                            onMarkAllRead = { vm.markAllNotificationsRead(notifications) },
                             onBack = { navController.popBackStack() }
                         )
                     }
@@ -574,9 +662,12 @@ private fun AuthenticatedOrivelleShell(
                             onOpenPrivacyStorage = { navController.navigate(OrivelleRoutes.PRIVACY_STORAGE) },
                             onOpenPermissions = { navController.navigate(OrivelleRoutes.PERMISSIONS) },
                             onOpenHelp = { navController.navigate(OrivelleRoutes.HELP_CENTER) },
-                            onOpenDeleteAccount = { navController.navigate(OrivelleRoutes.ACCOUNT_DELETE) },
+                            onOpenDeleteAccount = {
+                                vm.resetDeleteAccountState()
+                                navController.navigate(OrivelleRoutes.ACCOUNT_DELETE)
+                            },
                             onSignOut = {
-                                signOutUser(credentialManager, scope)
+                                signOutUser(context, credentialManager, scope)
                             },
                             onCopyMessage = { vm.showMessage(it) },
                             onBack = { navController.popBackStack() }
@@ -605,10 +696,17 @@ private fun AuthenticatedOrivelleShell(
 
                     composable(OrivelleRoutes.ACCOUNT_DELETE) {
                         AccountDeleteScreen(
+                            deleteState = deleteAccountState,
                             onConfirmDelete = {
-                                vm.deleteAccount {}
+                                vm.deleteAccount(context) {}
                             },
-                            onBack = { navController.popBackStack() }
+                            onReauthAndDelete = {
+                                vm.reauthenticateAndDeleteAccount(context, credentialManager) {}
+                            },
+                            onBack = {
+                                vm.resetDeleteAccountState()
+                                navController.popBackStack()
+                            }
                         )
                     }
                 }

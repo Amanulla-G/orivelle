@@ -197,7 +197,8 @@ fun PlannerScreen(
                             tasks = tasks,
                             reminders = reminders,
                             timeZoneId = timeZoneId,
-                            onOpenTask = onOpenTask
+                            onOpenTask = onOpenTask,
+                            onToggleTaskStatus = onToggleTaskStatus
                         )
                     }
                 }
@@ -308,7 +309,8 @@ private fun MonthlyCalendarCard(
     tasks: List<LifeTask>,
     reminders: List<LifeReminder>,
     timeZoneId: String,
-    onOpenTask: (String) -> Unit
+    onOpenTask: (String) -> Unit,
+    onToggleTaskStatus: (LifeTask, String) -> Unit
 ) {
     var monthOffset by remember { mutableIntStateOf(0) }
     val cal = remember(monthOffset, timeZoneId) {
@@ -321,7 +323,16 @@ private fun MonthlyCalendarCard(
     val month = cal.get(Calendar.MONTH)
     val daysInMonth = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
     val firstDow = cal.get(Calendar.DAY_OF_WEEK) - 1 // 0..6
-    var selectedDay by remember(monthOffset) { mutableIntStateOf(1) }
+    val defaultDay = remember(monthOffset, daysInMonth, timeZoneId) {
+        if (monthOffset == 0) {
+            Calendar.getInstance(TimeZone.getTimeZone(timeZoneId))
+                .get(Calendar.DAY_OF_MONTH)
+                .coerceIn(1, daysInMonth)
+        } else {
+            1
+        }
+    }
+    var selectedDay by remember(monthOffset) { mutableIntStateOf(defaultDay) }
 
     val monthTitle = remember(year, month) {
         val names = listOf("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
@@ -436,7 +447,14 @@ private fun MonthlyCalendarCard(
             }
         } else {
             dayTasks.forEach { t ->
-                TaskRowCard(task = t, onOpen = { onOpenTask(t.id) }, onToggle = {})
+                TaskRowCard(
+                    task = t,
+                    onOpen = { onOpenTask(t.id) },
+                    onToggle = {
+                        val next = if (t.status == "completed") "pending" else "completed"
+                        onToggleTaskStatus(t, next)
+                    }
+                )
             }
             dayReminders.forEach { rem ->
                 OrivelleCard {

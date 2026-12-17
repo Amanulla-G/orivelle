@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Delete Account &amp; Data — ORIVELLE</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 32px 20px 64px;
+      line-height: 1.65;
+      color: #1c1e26;
+      background: #fafbfc;
+    }
+    @media (prefers-color-scheme: dark) {
+      body { color: #e8eaed; background: #111318; }
+      .card { background: #1a1d24; border-color: #2b303c; }
+    }
+    .card {
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      border-radius: 14px;
+      padding: 20px 22px;
+      margin: 18px 0;
+    }
+    .warn {
+      border-left: 4px solid #dc2626;
+    }
+    ol, ul { padding-left: 20px; }
+  </style>
+</head>
+<body>
+  <h1>ORIVELLE Account &amp; Data Deletion</h1>
+  <p>This page explains how to permanently delete your <strong>ORIVELLE</strong> account (<code>com.aistudio.orivelle.qrmtvk</code>) and all personal data associated with it, as required by Google Play Data Safety policy.</p>
+
+  <div class="card">
+    <h2>Option 1: Instant Self-Service Deletion Inside the App (Recommended)</h2>
+    <ol>
+      <li>Open <strong>ORIVELLE</strong> on your Android device and sign in with your Google account.</li>
+      <li>Tap the profile icon at the top right of <strong>Life Home</strong> to open <strong>Profile &amp; Settings</strong>.</li>
+      <li>Tap <strong>Delete Account &amp; All Data</strong>.</li>
+      <li>Type <code>DELETE</code> and tap <strong>Permanently Delete My Account</strong>.</li>
+      <li>If your Google login is older than a few minutes, complete the quick Google re-verification prompt to finish deletion.</li>
+    </ol>
+  </div>
+
+  <div class="card">
+    <h2>Option 2: Request Account Deletion via Support (No App Installed)</h2>
+    <p>If you uninstalled ORIVELLE or cannot access the app, you may request permanent account deletion by emailing our support team from the Google email address linked to your account:</p>
+    <ul>
+      <li><strong>Email:</strong> <code>support@orivelle.example</code> <em>(replace with your verified Play Console developer support email before hosting)</em></li>
+      <li><strong>Subject:</strong> <code>ORIVELLE Account Deletion Request</code></li>
+      <li><strong>Include:</strong> Your account email address and (if known) your ORIVELLE User ID.</li>
+    </ul>
+    <p>Verified deletion requests are fulfilled within <strong>7 business days</strong>.</p>
+  </div>
+
+  <div class="card warn">
+    <h2>Data Deleted vs. Retention Summary</h2>
+    <ul>
+      <li><strong>Immediately &amp; Permanently Deleted:</strong> Firebase Authentication profile, Cloud Firestore user profile, Life Vault documents &amp; extracted summaries, tasks, checklists, reminders, notes, AI assistant conversations &amp; messages, notifications, owned Life Circles &amp; Circle items, your membership in other Life Circles, and local device caches/scheduled alarms (for in-app deletion).</li>
+      <li><strong>Retained Data:</strong> Zero personal documents, tasks, or notes are retained after confirmed deletion. Minimal anonymized crash/abuse logs retained by Firebase platform infrastructure expire automatically per standard Google Cloud retention windows.</li>
+    </ul>
+  </div>
+</body>
+</html>

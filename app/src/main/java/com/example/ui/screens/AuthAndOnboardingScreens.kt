@@ -91,7 +91,11 @@ fun WelcomeAuthScreen(
             context = context,
             credentialManager = credentialManager,
             onAuthSuccess = onAuthSuccess,
-            onUnauthenticated = {},
+            onUnauthenticated = { msg ->
+                if (!msg.isNullOrBlank()) {
+                    authError = msg
+                }
+            },
             scope = scope
         )
     }

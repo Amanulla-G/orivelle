@@ -33,12 +33,15 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.NoCredentialException
 import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuthInvalidUserException
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
@@ -47,6 +50,12 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+
+sealed interface ReauthResult {
+    data object Success : ReauthResult
+    data object Cancelled : ReauthResult
+    data class Error(val message: String) : ReauthResult
+}
 
 tailrec fun Context?.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -58,21 +67,38 @@ fun attemptAutoSignIn(
     context: Context,
     credentialManager: CredentialManager,
     onAuthSuccess: () -> Unit,
-    onUnauthenticated: () -> Unit,
+    onUnauthenticated: (String?) -> Unit,
     scope: CoroutineScope
 ) {
-    if (Firebase.auth.currentUser != null) {
-        onAuthSuccess()
+    val existingUser = Firebase.auth.currentUser
+    if (existingUser != null) {
+        scope.launch {
+            try {
+                // Validate cached session has not been revoked or disabled on Firebase Auth
+                existingUser.getIdToken(false).await()
+                onAuthSuccess()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: FirebaseAuthInvalidUserException) {
+                Log.w("Auth", "Stored Firebase session expired or user removed; signing out", e)
+                Firebase.auth.signOut()
+                onUnauthenticated("Your previous session expired. Please sign in again.")
+            } catch (_: Exception) {
+                // Offline network errors may fail token refresh transiently; keep valid cached user
+                onAuthSuccess()
+            }
+        }
         return
     }
+
     val activity = context.findActivity() ?: run {
-        onUnauthenticated()
+        onUnauthenticated(null)
         return
     }
     val clientId = try {
         context.getString(R.string.default_web_client_id)
     } catch (_: Exception) {
-        onUnauthenticated()
+        onUnauthenticated(null)
         return
     }
     val googleIdOption = GetGoogleIdOption.Builder()
@@ -92,12 +118,18 @@ fun attemptAutoSignIn(
                 Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
                 onAuthSuccess()
             } else {
-                onUnauthenticated()
+                onUnauthenticated(null)
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            onUnauthenticated()
+        } catch (_: NoCredentialException) {
+            onUnauthenticated(null)
+        } catch (e: GetCredentialCancellationException) {
+            Log.w("Auth", "Silent auto sign-in cancelled", e)
+            onUnauthenticated(null)
+        } catch (e: Exception) {
+            Log.w("Auth", "Silent auto sign-in unavailable", e)
+            onUnauthenticated(null)
         }
     }
 }
@@ -111,13 +143,13 @@ fun onGoogleSignInClicked(
     onAuthCancelled: () -> Unit = {}
 ) {
     val activity = context.findActivity() ?: run {
-        onAuthError("Unable to launch Google Sign-In without an Activity context")
+        onAuthError("Unable to launch Google Sign-In without an Activity context.")
         return
     }
     val clientId = try {
         context.getString(R.string.default_web_client_id)
     } catch (_: Exception) {
-        onAuthError("Google Sign-In configuration missing: default_web_client_id not found")
+        onAuthError("Google Sign-In configuration missing: default_web_client_id not found.")
         return
     }
 
@@ -134,13 +166,16 @@ fun onGoogleSignInClicked(
                 Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
                 onAuthSuccess()
             } else {
-                onAuthError("Unexpected credential type returned by Credential Manager.")
+                onAuthError("Unexpected credential type returned by Google Sign-In.")
             }
         } catch (e: GetCredentialCancellationException) {
-            Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
+            Log.w("Auth", "Google Sign-In flow cancelled or dismissed")
             onAuthCancelled()
         } catch (e: CancellationException) {
             throw e
+        } catch (e: GetCredentialException) {
+            Log.e("Auth", "Credential Manager error during Google Sign-In", e)
+            onAuthError(e.errorMessage?.toString() ?: "Google Sign-In failed. Check your Google account & Play Services.")
         } catch (e: Exception) {
             Log.e("Auth", "Google Sign-In failed", e)
             onAuthError(e.localizedMessage ?: "Google Sign-In failed. Please try again.")
@@ -148,7 +183,47 @@ fun onGoogleSignInClicked(
     }
 }
 
+suspend fun reauthenticateWithGoogle(
+    context: Context,
+    credentialManager: CredentialManager
+): ReauthResult {
+    val currentUser = Firebase.auth.currentUser
+        ?: return ReauthResult.Error("No signed-in user session found.")
+    val activity = context.findActivity()
+        ?: return ReauthResult.Error("Unable to open Google verification dialog from this context.")
+    val clientId = try {
+        context.getString(R.string.default_web_client_id)
+    } catch (_: Exception) {
+        return ReauthResult.Error("Google Sign-In client ID configuration is missing.")
+    }
+
+    val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
+    val request = GetCredentialRequest.Builder()
+        .addCredentialOption(signInOption)
+        .build()
+
+    return try {
+        val cred = credentialManager.getCredential(activity, request).credential
+        if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+            val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
+            currentUser.reauthenticate(GoogleAuthProvider.getCredential(token, null)).await()
+            ReauthResult.Success
+        } else {
+            ReauthResult.Error("Invalid credential returned during Google re-authentication.")
+        }
+    } catch (e: GetCredentialCancellationException) {
+        Log.w("Auth", "Google re-authentication cancelled")
+        ReauthResult.Cancelled
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.e("Auth", "Google re-authentication failed", e)
+        ReauthResult.Error(e.localizedMessage ?: "Re-authentication failed. Please sign in with your matching Google account.")
+    }
+}
+
 fun signOutUser(
+    context: Context,
     credentialManager: CredentialManager,
     scope: CoroutineScope,
     onSignOutComplete: () -> Unit = {}
@@ -156,6 +231,8 @@ fun signOutUser(
     scope.launch {
         withContext(NonCancellable) {
             try {
+                NotificationHelper.cancelAllScheduledReminders(context)
+                PdfAndFileExtractor.cleanupTempFiles(context)
                 credentialManager.clearCredentialState(ClearCredentialStateRequest())
             } catch (e: Exception) {
                 Log.w("Auth", "Failed to clear credential state: ${e.message}")
@@ -180,6 +257,7 @@ fun GoogleSignInButton(
 
     Button(
         onClick = {
+            if (isLoading) return@Button
             isLoading = true
             onGoogleSignInClicked(
                 context = context,

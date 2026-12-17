@@ -10,12 +10,14 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.example.core.NotificationHelper
 import com.example.core.configureAppCheck
 import com.example.ui.navigation.OrivelleApp
 
 class MainActivity : ComponentActivity() {
     private var sharedText by mutableStateOf<String?>(null)
     private var sharedUriString by mutableStateOf<String?>(null)
+    private var notificationRoute by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -25,14 +27,19 @@ class MainActivity : ComponentActivity() {
 
         enableEdgeToEdge()
         extractShareIntent(intent)
+        extractNotificationIntent(intent)
 
         setContent {
             OrivelleApp(
                 sharedIntentText = sharedText,
                 sharedIntentUriString = sharedUriString,
+                notificationTargetRoute = notificationRoute,
                 onConsumeSharedIntent = {
                     sharedText = null
                     sharedUriString = null
+                },
+                onConsumeNotificationRoute = {
+                    notificationRoute = null
                 }
             )
         }
@@ -40,7 +47,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         extractShareIntent(intent)
+        extractNotificationIntent(intent)
+    }
+
+    private fun extractNotificationIntent(intent: Intent?) {
+        val route = intent?.getStringExtra(NotificationHelper.EXTRA_NAV_ROUTE)
+        if (!route.isNullOrBlank()) {
+            notificationRoute = route
+        }
     }
 
     private fun extractShareIntent(intent: Intent?) {

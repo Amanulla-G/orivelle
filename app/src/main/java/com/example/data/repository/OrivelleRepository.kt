@@ -2,7 +2,10 @@ package com.example.data.repository
 
 import android.content.Context
 import com.example.R
+import com.example.core.NotificationHelper
 import com.example.core.OperationType
+import com.example.core.PdfAndFileExtractor
+import com.example.core.PreferencesStore
 import com.example.core.handleFirestoreError
 import com.example.data.model.ActionSuggestion
 import com.example.data.model.AiConversation
@@ -17,7 +20,9 @@ import com.example.data.model.LifeTask
 import com.example.data.model.UserProfile
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
@@ -34,10 +39,27 @@ import kotlinx.coroutines.tasks.await
 import org.json.JSONArray
 import org.json.JSONObject
 
+sealed interface AccountDeletionOutcome {
+    data object Success : AccountDeletionOutcome
+    data object RequiresRecentLogin : AccountDeletionOutcome
+    data class Failure(val message: String) : AccountDeletionOutcome
+}
+
 class OrivelleRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
 ) {
+    companion object {
+        private const val RECENT_LOGIN_MAX_AGE_MS = 240_000L // 4 minutes (safely inside Firebase 5-min window)
+        private const val BATCH_DELETE_CHUNK_SIZE = 450
+
+        private fun nonNullMap(vararg entries: Pair<String, Any?>): Map<String, Any> = buildMap {
+            for ((k, v) in entries) {
+                if (v != null) put(k, v)
+            }
+        }
+    }
+
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
@@ -50,6 +72,15 @@ class OrivelleRepository(
     }
 
     private fun userDoc(uid: String) = db.collection("users").document(uid)
+
+    private suspend fun deleteInChunks(refs: List<DocumentReference>) {
+        if (refs.isEmpty()) return
+        refs.chunked(BATCH_DELETE_CHUNK_SIZE).forEach { chunk ->
+            val batch = db.batch()
+            chunk.forEach { batch.delete(it) }
+            batch.commit().await()
+        }
+    }
 
     private fun <T> observeUserSubcollection(
         subcollection: String,
@@ -189,13 +220,14 @@ class OrivelleRepository(
         val col = userDoc(uid).collection("documents")
         val ref = if (doc.id.isNotBlank()) col.document(doc.id) else col.document()
         return try {
-            val payload = mapOf(
+            val cleanSize = doc.fileSizeBytes.coerceAtLeast(0L)
+            val payload = nonNullMap(
                 "userId" to uid,
                 "title" to doc.title.trim().ifBlank { "Untitled Document" }.take(160),
                 "category" to doc.category.trim().ifBlank { "Personal" }.take(40),
                 "sourceType" to doc.sourceType,
                 "mimeType" to doc.mimeType.take(80),
-                "fileSizeBytes" to doc.fileSizeBytes.coerceAtLeast(0L),
+                "fileSizeBytes" to cleanSize,
                 "rawText" to doc.rawText.take(50000),
                 "sourceUrl" to doc.sourceUrl.take(1000).ifBlank { null },
                 "localFileUri" to doc.localFileUri.take(500).ifBlank { null },
@@ -203,18 +235,18 @@ class OrivelleRepository(
                 "detectedLanguage" to doc.detectedLanguage.take(20).ifBlank { null },
                 "aiConfidence" to doc.aiConfidence.coerceIn(0.0, 1.0),
                 "processingStatus" to doc.processingStatus,
-                "tags" to doc.tags.take(10).map { it.take(32) },
+                "tags" to doc.tags.take(10).map { it.trim().take(32) }.filter { it.isNotEmpty() },
                 "favorite" to doc.favorite,
                 "archived" to doc.archived,
                 "extractedDates" to doc.extractedDates.take(20).map { it.take(60) },
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
-            ).filterValues { it != null } as Map<String, Any>
+            )
 
             ref.set(payload).await()
             userDoc(uid).update(
                 mapOf(
-                    "storageUsedBytes" to FieldValue.increment(doc.fileSizeBytes.coerceAtLeast(0L)),
+                    "storageUsedBytes" to FieldValue.increment(cleanSize),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -235,7 +267,8 @@ class OrivelleRepository(
         archived: Boolean? = null,
         aiSummary: String? = null,
         processingStatus: String? = null,
-        extractedDates: List<String>? = null
+        extractedDates: List<String>? = null,
+        tags: List<String>? = null
     ): Result<Unit> {
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
         val ref = userDoc(uid).collection("documents").document(docId)
@@ -247,7 +280,8 @@ class OrivelleRepository(
             archived?.let { updates["archived"] = it }
             aiSummary?.let { updates["aiSummary"] = it.take(4000) }
             processingStatus?.let { updates["processingStatus"] = it }
-            extractedDates?.let { updates["extractedDates"] = it.take(20) }
+            extractedDates?.let { updates["extractedDates"] = it.take(20).map { d -> d.take(60) } }
+            tags?.let { updates["tags"] = it.map { t -> t.trim().take(32) }.filter { t -> t.isNotEmpty() }.take(10) }
             ref.update(updates).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -260,22 +294,31 @@ class OrivelleRepository(
 
     suspend fun deleteDocument(docId: String, fileSizeBytes: Long): Result<Unit> {
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
-        val ref = userDoc(uid).collection("documents").document(docId)
+        val docRef = userDoc(uid).collection("documents").document(docId)
+        val uRef = userDoc(uid)
         return try {
-            ref.delete().await()
-            if (fileSizeBytes > 0) {
-                userDoc(uid).update(
-                    mapOf(
-                        "storageUsedBytes" to FieldValue.increment(-fileSizeBytes),
-                        "updatedAt" to FieldValue.serverTimestamp()
+            docRef.delete().await()
+            if (fileSizeBytes > 0L) {
+                // Transactionally clamp storageUsedBytes >= 0 so Firestore security rule (>= 0) never rejects
+                db.runTransaction { tx ->
+                    val snap = tx.get(uRef)
+                    val current = snap.getLong("storageUsedBytes") ?: 0L
+                    val clamped = (current - fileSizeBytes).coerceAtLeast(0L)
+                    tx.update(
+                        uRef,
+                        mapOf(
+                            "storageUsedBytes" to clamped,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
                     )
-                ).await()
+                    null
+                }.await()
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, ref.path)
+            handleFirestoreError(e, OperationType.DELETE, docRef.path)
             Result.failure(e)
         }
     }
@@ -291,21 +334,21 @@ class OrivelleRepository(
             val batch = db.batch()
             suggestions.forEach { s ->
                 val ref = col.document()
-                val payload = mapOf(
+                val payload = nonNullMap(
                     "userId" to uid,
                     "documentId" to s.documentId.take(128).ifBlank { null },
                     "documentTitle" to s.documentTitle.take(160),
                     "title" to s.title.trim().ifBlank { "Suggested Action" }.take(160),
                     "description" to s.description.take(1000),
-                    "actionType" to s.actionType,
+                    "actionType" to AiIntelligenceService.normalizeActionType(s.actionType),
                     "proposedDateLabel" to s.proposedDateLabel.take(60),
                     "proposedDueAtMillis" to s.proposedDueAtMillis,
-                    "priority" to s.priority,
+                    "priority" to AiIntelligenceService.normalizePriority(s.priority),
                     "confidence" to s.confidence.coerceIn(0.0, 1.0),
                     "status" to "pending",
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
-                ).filterValues { it != null } as Map<String, Any>
+                )
                 batch.set(ref, payload)
             }
             batch.commit().await()
@@ -325,10 +368,25 @@ class OrivelleRepository(
         editedDateLabel: String,
         editedDueAtMillis: Long?,
         editedPriority: String
-    ): Result<Unit> {
+    ): Result<String?> {
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
         val sugRef = userDoc(uid).collection("suggestions").document(suggestion.id)
         return try {
+            val sourceCategory = if (suggestion.documentId.isNotBlank()) {
+                runCatching {
+                    userDoc(uid).collection("documents")
+                        .document(suggestion.documentId)
+                        .get()
+                        .await()
+                        .getString("category")
+                        ?.trim()
+                        ?.ifBlank { null }
+                }.getOrNull() ?: "Personal"
+            } else {
+                "Personal"
+            }
+
+            val cleanPriority = AiIntelligenceService.normalizePriority(editedPriority)
             val batch = db.batch()
             batch.update(
                 sugRef,
@@ -336,36 +394,38 @@ class OrivelleRepository(
                     "title" to editedTitle.trim().ifBlank { suggestion.title }.take(160),
                     "description" to editedDescription.take(1000),
                     "proposedDateLabel" to editedDateLabel.take(60),
-                    "priority" to editedPriority,
+                    "priority" to cleanPriority,
                     "status" to "approved",
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
+            var createdReminderId: String? = null
             if (suggestion.actionType == "reminder") {
                 val remRef = userDoc(uid).collection("reminders").document()
+                createdReminderId = remRef.id
                 val triggerMillis = editedDueAtMillis ?: (System.currentTimeMillis() + 86_400_000L)
-                val remPayload = mapOf(
+                val remPayload = nonNullMap(
                     "userId" to uid,
                     "title" to editedTitle.trim().ifBlank { suggestion.title }.take(160),
                     "message" to editedDescription.take(500),
                     "triggerAtMillis" to triggerMillis,
                     "triggerDateLabel" to editedDateLabel.ifBlank { "Upcoming" }.take(60),
-                    "category" to "Personal",
+                    "category" to sourceCategory.take(40),
                     "delivered" to false,
                     "enabled" to true,
                     "sourceDocumentId" to suggestion.documentId.take(128).ifBlank { null },
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
-                ).filterValues { it != null } as Map<String, Any>
+                )
                 batch.set(remRef, remPayload)
             } else {
                 val taskRef = userDoc(uid).collection("tasks").document()
-                val taskPayload = mapOf(
+                val taskPayload = nonNullMap(
                     "userId" to uid,
                     "title" to editedTitle.trim().ifBlank { suggestion.title }.take(160),
                     "description" to editedDescription.take(2000),
-                    "category" to "Personal",
-                    "priority" to editedPriority,
+                    "category" to sourceCategory.take(40),
+                    "priority" to cleanPriority,
                     "status" to "pending",
                     "dueDateMillis" to editedDueAtMillis,
                     "dueDateLabel" to editedDateLabel.take(60).ifBlank { null },
@@ -374,11 +434,11 @@ class OrivelleRepository(
                     "checklist" to emptyList<String>(),
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
-                ).filterValues { it != null } as Map<String, Any>
+                )
                 batch.set(taskRef, taskPayload)
             }
             batch.commit().await()
-            Result.success(Unit)
+            Result.success(createdReminderId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -415,12 +475,12 @@ class OrivelleRepository(
         val col = userDoc(uid).collection("tasks")
         val ref = if (task.id.isNotBlank()) col.document(task.id) else col.document()
         return try {
-            val payload = mapOf(
+            val payload = nonNullMap(
                 "userId" to uid,
                 "title" to task.title.trim().ifBlank { "Untitled Task" }.take(160),
                 "description" to task.description.take(2000),
                 "category" to task.category.trim().ifBlank { "Personal" }.take(40),
-                "priority" to task.priority,
+                "priority" to AiIntelligenceService.normalizePriority(task.priority),
                 "status" to task.status,
                 "dueDateMillis" to task.dueDateMillis,
                 "dueDateLabel" to task.dueDateLabel.take(60).ifBlank { null },
@@ -429,7 +489,7 @@ class OrivelleRepository(
                 "checklist" to task.checklist.take(20).map { it.take(120) },
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
-            ).filterValues { it != null } as Map<String, Any>
+            )
             ref.set(payload).await()
             Result.success(ref.id)
         } catch (e: CancellationException) {
@@ -459,7 +519,7 @@ class OrivelleRepository(
             title?.let { updates["title"] = it.trim().ifBlank { "Untitled Task" }.take(160) }
             description?.let { updates["description"] = it.take(2000) }
             category?.let { updates["category"] = it.trim().ifBlank { "Personal" }.take(40) }
-            priority?.let { updates["priority"] = it }
+            priority?.let { updates["priority"] = AiIntelligenceService.normalizePriority(it) }
             status?.let { updates["status"] = it }
             dueDateMillis?.let { updates["dueDateMillis"] = it }
             dueDateLabel?.let { updates["dueDateLabel"] = it.take(60) }
@@ -497,7 +557,7 @@ class OrivelleRepository(
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
         val ref = userDoc(uid).collection("reminders").document()
         return try {
-            val payload = mapOf(
+            val payload = nonNullMap(
                 "userId" to uid,
                 "title" to reminder.title.trim().ifBlank { "Reminder" }.take(160),
                 "message" to reminder.message.take(500),
@@ -509,7 +569,7 @@ class OrivelleRepository(
                 "sourceDocumentId" to reminder.sourceDocumentId.take(128).ifBlank { null },
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
-            ).filterValues { it != null } as Map<String, Any>
+            )
             ref.set(payload).await()
             Result.success(ref.id)
         } catch (e: CancellationException) {
@@ -696,10 +756,7 @@ class OrivelleRepository(
         val convRef = userDoc(uid).collection("conversations").document(conversationId)
         return try {
             val msgs = convRef.collection("messages").get().await()
-            val batch = db.batch()
-            msgs.documents.forEach { batch.delete(it.reference) }
-            batch.delete(convRef)
-            batch.commit().await()
+            deleteInChunks(msgs.documents.map { it.reference } + convRef)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -717,7 +774,7 @@ class OrivelleRepository(
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
         val ref = userDoc(uid).collection("notifications").document()
         return try {
-            val payload = mapOf(
+            val payload = nonNullMap(
                 "userId" to uid,
                 "title" to title.trim().ifBlank { "Update" }.take(160),
                 "body" to body.take(500),
@@ -725,7 +782,7 @@ class OrivelleRepository(
                 "read" to false,
                 "relatedId" to relatedId.take(128).ifBlank { null },
                 "createdAt" to FieldValue.serverTimestamp()
-            ).filterValues { it != null } as Map<String, Any>
+            )
             ref.set(payload).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -746,6 +803,25 @@ class OrivelleRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, ref.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun markAllNotificationsRead(unreadIds: List<String>): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
+        if (unreadIds.isEmpty()) return Result.success(Unit)
+        val col = userDoc(uid).collection("notifications")
+        return try {
+            unreadIds.chunked(BATCH_DELETE_CHUNK_SIZE).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { id -> batch.update(col.document(id), "read", true) }
+                batch.commit().await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, col.path)
             Result.failure(e)
         }
     }
@@ -820,13 +896,41 @@ class OrivelleRepository(
         }
     }
 
+    private suspend fun syncCircleItemsMembership(circleId: String, memberUids: List<String>) {
+        val itemsSnap = db.collection("circles").document(circleId).collection("items").get().await()
+        itemsSnap.documents.chunked(BATCH_DELETE_CHUNK_SIZE).forEach { chunk ->
+            val batch = db.batch()
+            chunk.forEach { itemDoc ->
+                batch.update(
+                    itemDoc.reference,
+                    mapOf(
+                        "memberUids" to memberUids,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+            batch.commit().await()
+        }
+    }
+
     suspend fun addCircleMemberLabel(circle: LifeCircle, memberUidOrTag: String, memberLabel: String): Result<Unit> {
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
+        if (circle.ownerId != uid) {
+            return Result.failure(IllegalStateException("Only the circle owner can add members."))
+        }
+        val cleanUid = memberUidOrTag.trim()
+        val cleanLabel = memberLabel.trim().take(60)
+        if (cleanUid.isBlank() || cleanLabel.isBlank()) {
+            return Result.failure(IllegalArgumentException("Both member name and User ID are required."))
+        }
         val ref = db.collection("circles").document(circle.id)
         return try {
-            val cleanUid = memberUidOrTag.trim().ifBlank { uid }
             val updatedUids = (circle.memberUids + cleanUid).distinct().take(20)
-            val updatedLabels = (circle.memberLabels + memberLabel.trim().take(60)).distinct().take(20)
+            val updatedLabels = if (cleanUid in circle.memberUids) {
+                circle.memberLabels
+            } else {
+                (circle.memberLabels + cleanLabel).take(20)
+            }
             ref.update(
                 mapOf(
                     "memberUids" to updatedUids,
@@ -834,6 +938,7 @@ class OrivelleRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
+            syncCircleItemsMembership(circle.id, updatedUids)
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -845,16 +950,48 @@ class OrivelleRepository(
 
     suspend fun revokeCircleMember(circle: LifeCircle, memberIndex: Int): Result<Unit> {
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
+        if (circle.ownerId != uid) {
+            return Result.failure(IllegalStateException("Only the circle owner can revoke members."))
+        }
+        val targetUid = circle.memberUids.getOrNull(memberIndex)
+            ?: return Result.failure(IllegalArgumentException("Invalid member selection."))
+        if (targetUid == circle.ownerId) {
+            return Result.failure(IllegalArgumentException("The circle owner cannot be removed."))
+        }
         val ref = db.collection("circles").document(circle.id)
         return try {
             val newLabels = circle.memberLabels.filterIndexed { idx, _ -> idx != memberIndex }
-            val newUids = circle.memberUids.filterIndexed { idx, memberUid ->
-                if (idx == memberIndex && memberUid != circle.ownerId) false else true
+            val newUids = circle.memberUids.filterIndexed { idx, mUid ->
+                !(idx == memberIndex && mUid != circle.ownerId)
             }
             ref.update(
                 mapOf(
                     "memberUids" to newUids,
                     "memberLabels" to newLabels,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            syncCircleItemsMembership(circle.id, newUids)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, ref.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun leaveCircle(circle: LifeCircle): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
+        if (uid == circle.ownerId) {
+            return Result.failure(IllegalStateException("Circle owners cannot leave their own circle."))
+        }
+        val ref = db.collection("circles").document(circle.id)
+        return try {
+            val updatedUids = circle.memberUids.filter { it != uid }.ifEmpty { listOf(circle.ownerId) }
+            ref.update(
+                mapOf(
+                    "memberUids" to updatedUids,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -914,7 +1051,16 @@ class OrivelleRepository(
             root.put("exportedAtMillis", System.currentTimeMillis())
             root.put("userId", uid)
 
-            val subcollections = listOf("documents", "tasks", "reminders", "notes", "suggestions", "notifications")
+            val profileSnap = userDoc(uid).get().await()
+            if (profileSnap.exists()) {
+                val profileObj = JSONObject()
+                profileSnap.data?.forEach { (k, v) -> profileObj.put(k, v?.toString() ?: "") }
+                root.put("profile", profileObj)
+            }
+
+            val subcollections = listOf(
+                "documents", "tasks", "reminders", "notes", "suggestions", "notifications", "conversations"
+            )
             for (sub in subcollections) {
                 val snap = userDoc(uid).collection(sub).get().await()
                 val arr = JSONArray()
@@ -935,34 +1081,81 @@ class OrivelleRepository(
         }
     }
 
-    suspend fun deleteAccountAndData(): Result<Unit> {
-        val user = auth.currentUser ?: return Result.failure(IllegalStateException("Not signed in"))
+    suspend fun deleteAccountAndData(context: Context): AccountDeletionOutcome {
+        val user = auth.currentUser ?: return AccountDeletionOutcome.Failure("No signed-in user session.")
         val uid = user.uid
+
+        // Pre-flight check: ensure login is recent BEFORE wiping cloud records so we never
+        // leave orphaned data deleted while the Firebase Auth account remains active.
+        val lastSignIn = user.metadata?.lastSignInTimestamp ?: 0L
+        if (lastSignIn > 0L && (System.currentTimeMillis() - lastSignIn) > RECENT_LOGIN_MAX_AGE_MS) {
+            return AccountDeletionOutcome.RequiresRecentLogin
+        }
+
         return try {
+            val refsToDelete = mutableListOf<DocumentReference>()
+
             val convSnap = userDoc(uid).collection("conversations").get().await()
             for (conv in convSnap.documents) {
                 val msgs = conv.reference.collection("messages").get().await()
-                msgs.documents.forEach { it.reference.delete().await() }
-                conv.reference.delete().await()
+                msgs.documents.forEach { refsToDelete.add(it.reference) }
+                refsToDelete.add(conv.reference)
             }
+
             val subcollections = listOf("documents", "tasks", "reminders", "notes", "suggestions", "notifications")
             for (sub in subcollections) {
                 val snap = userDoc(uid).collection(sub).get().await()
-                snap.documents.forEach { it.reference.delete().await() }
+                snap.documents.forEach { refsToDelete.add(it.reference) }
             }
-            userDoc(uid).delete().await()
+
+            val memberCircles = db.collection("circles")
+                .whereArrayContains("memberUids", uid)
+                .get()
+                .await()
+            for (circleDoc in memberCircles.documents) {
+                val ownerId = circleDoc.getString("ownerId").orEmpty()
+                if (ownerId == uid) {
+                    val items = circleDoc.reference.collection("items").get().await()
+                    items.documents.forEach { refsToDelete.add(it.reference) }
+                    refsToDelete.add(circleDoc.reference)
+                } else {
+                    val currentUids = (circleDoc.get("memberUids") as? List<*>)
+                        ?.mapNotNull { it as? String }
+                        ?.filter { it != uid }
+                        ?.ifEmpty { listOf(ownerId) }
+                        ?: listOf(ownerId)
+                    circleDoc.reference.update(
+                        mapOf(
+                            "memberUids" to currentUids,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
+            }
+
+            refsToDelete.add(userDoc(uid))
+            deleteInChunks(refsToDelete)
+
             try {
                 user.delete().await()
-            } catch (_: Exception) {
-                // If recent-login is required by Firebase Auth, signing out still clears local session after data wipe
-                auth.signOut()
+            } catch (recentErr: FirebaseAuthRecentLoginRequiredException) {
+                return AccountDeletionOutcome.RequiresRecentLogin
             }
-            Result.success(Unit)
+
+            // Clear device-local state strictly after confirmed remote deletion
+            PreferencesStore(context.applicationContext).clearAll()
+            NotificationHelper.cancelAllScheduledReminders(context)
+            PdfAndFileExtractor.cleanupTempFiles(context)
+            auth.signOut()
+
+            AccountDeletionOutcome.Success
         } catch (e: CancellationException) {
             throw e
+        } catch (e: FirebaseAuthRecentLoginRequiredException) {
+            AccountDeletionOutcome.RequiresRecentLogin
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, "users/$uid")
-            Result.failure(e)
+            AccountDeletionOutcome.Failure(e.localizedMessage ?: "Failed to complete account deletion.")
         }
     }
 }

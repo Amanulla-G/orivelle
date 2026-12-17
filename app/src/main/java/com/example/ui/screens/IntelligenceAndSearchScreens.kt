@@ -316,13 +316,25 @@ private fun ChatBubble(
 
 @Composable
 fun PersonalSearchScreen(
-    onSearch: (query: String, category: String) -> List<SearchHit>,
+    documents: List<com.example.data.model.LifeDocument>,
+    tasks: List<com.example.data.model.LifeTask>,
+    notes: List<com.example.data.model.LifeNote>,
+    reminders: List<com.example.data.model.LifeReminder>,
     onHitClick: (SearchHit) -> Unit,
     onBack: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
     var category by remember { mutableStateOf("All") }
-    val results = remember(query, category) { onSearch(query, category) }
+    val results = remember(query, category, documents, tasks, notes, reminders) {
+        com.example.ui.viewmodel.OrivelleViewModel.filterSearchHits(
+            query = query,
+            categoryFilter = category,
+            documents = documents,
+            tasks = tasks,
+            notes = notes,
+            reminders = reminders
+        )
+    }
 
     Scaffold(
         topBar = { OrivelleSubpageTopBar(title = "Universal Search", onBack = onBack) },

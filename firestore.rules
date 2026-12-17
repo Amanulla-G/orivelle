@@ -472,7 +472,9 @@ service cloud.firestore {
                           ])) ||
                          (request.auth.uid != existing().ownerId &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) &&
-                          !(request.auth.uid in incoming().memberUids))
+                          !(request.auth.uid in incoming().memberUids) &&
+                          existing().memberUids.toSet().difference(incoming().memberUids.toSet()) == [request.auth.uid].toSet() &&
+                          incoming().memberUids.toSet().difference(existing().memberUids.toSet()).size() == 0)
                        );
 
       allow delete: if isValidId(circleId) &&

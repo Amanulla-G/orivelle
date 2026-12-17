@@ -175,7 +175,7 @@ fun HomeDashboardScreen(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
-                                text = firstName.take(1).uppercase(),
+                                text = firstName.trim().take(1).uppercase().ifBlank { "O" },
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )

@@ -383,4 +383,42 @@ test("Life Circles: member-scoped queries succeed, unfiltered queries and non-me
 
   // Non-member Charlie cannot read or write circle items
   await assertFails(charlieDb.collection("circles").doc("fam_1").collection("items").get());
+
+  // Non-owner Bob cannot inject or remove another member when leaving, only himself
+  await assertFails(
+    bobDb.collection("circles").doc("fam_1").update({
+      memberUids: [ALICE_UID, CHARLIE_UID],
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Non-owner Bob CAN leave cleanly by removing only his own UID
+  await assertSucceeds(
+    bobDb.collection("circles").doc("fam_1").update({
+      memberUids: [ALICE_UID],
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Negative storageUsedBytes rejected
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "Alice",
+      language: "en-IN",
+      timeZone: "Asia/Kolkata",
+      themeMode: "system",
+      planTier: "free",
+      onboardingDone: false,
+      notifyTaskReminders: true,
+      notifyDeadlines: true,
+      notifyProcessing: true,
+      storageUsedBytes: -1,
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+
+  // Owner Alice can delete the circle
+  await assertSucceeds(aliceDb.collection("circles").doc("fam_1").delete());
 });

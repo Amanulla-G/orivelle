@@ -8,7 +8,9 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.security.MessageDigest
 
 data class ExtractedFilePayload(
@@ -22,13 +24,48 @@ data class ExtractedFilePayload(
 )
 
 object PdfAndFileExtractor {
-    private const val MAX_FILE_BYTES = 15L * 1024L * 1024L
+    const val MAX_FILE_BYTES = 15L * 1024L * 1024L
     private val ALLOWED_MIME_PREFIXES = listOf("image/", "text/", "application/pdf")
 
     fun createCameraCaptureUri(context: Context): Uri {
+        cleanupOldCaptures(context)
         val dir = File(context.cacheDir, "captures").apply { mkdirs() }
         val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    }
+
+    fun cleanupOldCaptures(context: Context, maxAgeMillis: Long = 3_600_000L) {
+        val dir = File(context.cacheDir, "captures")
+        if (!dir.exists()) return
+        val cutoff = System.currentTimeMillis() - maxAgeMillis
+        dir.listFiles()?.forEach { file ->
+            if (file.lastModified() < cutoff) {
+                file.delete()
+            }
+        }
+    }
+
+    fun cleanupTempFiles(context: Context) {
+        runCatching {
+            File(context.cacheDir, "captures").deleteRecursively()
+            File(context.filesDir, "exports").deleteRecursively()
+        }
+    }
+
+    fun readBytesBounded(input: InputStream, maxBytes: Long = MAX_FILE_BYTES): ByteArray? {
+        val buffer = ByteArray(16 * 1024)
+        val out = ByteArrayOutputStream()
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                return null
+            }
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
     }
 
     fun readUriMetadataAndExtract(context: Context, uri: Uri, forceSourceType: String? = null): Result<ExtractedFilePayload> {
@@ -49,23 +86,28 @@ object PdfAndFileExtractor {
                         val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                         val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
                         if (nameIdx >= 0) displayName = cursor.getString(nameIdx) ?: displayName
-                        if (sizeIdx >= 0) sizeBytes = cursor.getLong(sizeIdx)
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) sizeBytes = cursor.getLong(sizeIdx)
                     }
                 }
 
-            val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return Result.failure(IllegalStateException("Unable to read selected file."))
+            if (sizeBytes > MAX_FILE_BYTES) {
+                return Result.failure(
+                    IllegalArgumentException("File exceeds the 15 MB upload limit (${DateTimeUtils.formatBytes(sizeBytes)}).")
+                )
+            }
+
+            val bytes = resolver.openInputStream(uri)?.use { stream ->
+                readBytesBounded(stream, MAX_FILE_BYTES)
+            } ?: run {
+                return Result.failure(
+                    IllegalArgumentException("File exceeds the 15 MB upload limit or could not be opened.")
+                )
+            }
 
             if (bytes.isEmpty()) {
                 return Result.failure(IllegalArgumentException("The selected file is empty."))
             }
             val actualSize = if (sizeBytes > 0L) sizeBytes else bytes.size.toLong()
-            if (actualSize > MAX_FILE_BYTES) {
-                return Result.failure(
-                    IllegalArgumentException("File exceeds the 15 MB upload limit (${DateTimeUtils.formatBytes(actualSize)}).")
-                )
-            }
-
             val contentHash = sha256(bytes)
 
             when {
@@ -161,7 +203,7 @@ object PdfAndFileExtractor {
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
     }
 
-    private fun guessMimeFromUri(uri: Uri): String {
+    fun guessMimeFromUri(uri: Uri): String {
         val str = uri.toString().lowercase()
         return when {
             str.endsWith(".pdf") -> "application/pdf"

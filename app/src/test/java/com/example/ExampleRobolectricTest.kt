@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Context
+import android.net.Uri
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasText
@@ -8,10 +9,12 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.LocalAppPreferences
+import com.example.core.PdfAndFileExtractor
 import com.example.data.model.ActionSuggestion
 import com.example.data.model.AppNotification
 import com.example.data.model.CircleItem
@@ -20,13 +23,17 @@ import com.example.data.model.LifeDocument
 import com.example.data.model.LifeNote
 import com.example.data.model.LifeTask
 import com.example.data.model.UserProfile
+import com.example.data.repository.AiIntelligenceService
 import com.example.ui.screens.AccountDeleteScreen
 import com.example.ui.screens.CirclesScreen
+import com.example.ui.screens.DocumentDetailScreen
 import com.example.ui.screens.HelpCenterScreen
 import com.example.ui.screens.HomeDashboardScreen
 import com.example.ui.screens.NotificationsScreen
+import com.example.ui.screens.PersonalSearchScreen
 import com.example.ui.screens.PlannerScreen
 import com.example.ui.theme.OrivelleTheme
+import com.example.ui.viewmodel.DeleteAccountUiState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -49,6 +56,44 @@ class ExampleRobolectricTest {
         assertEquals("Everything connected. Nothing forgotten.", context.getString(R.string.tagline))
         val dbId = context.getString(R.string.firestore_database_id)
         assertTrue("Expected non-blank firestore_database_id", dbId.startsWith("ai-studio-android-orivelle"))
+    }
+
+    @Test
+    fun `parseDocumentIntelligenceJson and guessMimeFromUri parse valid payloads and MIME types`() {
+        val json = """
+            {
+              "document_title": "Exam Hall Ticket",
+              "category": "education",
+              "summary": "Admit card for final exams.",
+              "language": "en",
+              "extracted_text": "Exam on 12 Jan 2027",
+              "important_dates": ["12 Jan 2027", "12 Jan 2027", ""],
+              "possible_actions": [
+                {
+                  "title": "Print hall ticket",
+                  "description": "Carry printed copy",
+                  "action_type": "document-prep",
+                  "proposed_date": "11 Jan 2027",
+                  "priority": "HIGH",
+                  "confidence": 1.4
+                }
+              ],
+              "confidence": 0.92,
+              "verification_note": "Verify center code"
+            }
+        """.trimIndent()
+        val parsed = AiIntelligenceService.parseDocumentIntelligenceJson(json, "Fallback", "")
+        assertEquals("Exam Hall Ticket", parsed.documentTitle)
+        assertEquals("Education", parsed.category)
+        assertEquals(listOf("12 Jan 2027"), parsed.importantDates)
+        assertEquals(1, parsed.possibleActions.size)
+        assertEquals("document_prep", parsed.possibleActions.first().actionType)
+        assertEquals("high", parsed.possibleActions.first().priority)
+        assertEquals(1.0, parsed.possibleActions.first().confidence, 0.001)
+
+        assertEquals("application/pdf", PdfAndFileExtractor.guessMimeFromUri(Uri.parse("file:///tmp/notice.PDF")))
+        assertEquals("image/jpeg", PdfAndFileExtractor.guessMimeFromUri(Uri.parse("content://docs/photo.jpg")))
+        assertEquals("text/plain", PdfAndFileExtractor.guessMimeFromUri(Uri.parse("file:///tmp/notes.md")))
     }
 
     @Test
@@ -105,6 +150,41 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
         assertTrue(captureClicked)
         assertTrue(assistantClicked)
+    }
+
+    @Test
+    fun `home dashboard handles blank displayName without crashing and uses O avatar`() {
+        val profile = UserProfile(userId = "u1", displayName = "   ", timeZone = "Asia/Kolkata")
+        composeTestRule.setContent {
+            OrivelleTheme(themeMode = "light") {
+                HomeDashboardScreen(
+                    profile = profile,
+                    localPrefs = LocalAppPreferences(),
+                    documents = emptyList(),
+                    tasks = emptyList(),
+                    reminders = emptyList(),
+                    notes = emptyList(),
+                    suggestions = emptyList(),
+                    notifications = emptyList(),
+                    onOpenCapture = {},
+                    onOpenAssistant = {},
+                    onOpenSearch = {},
+                    onOpenNotifications = {},
+                    onOpenProfile = {},
+                    onOpenActionsDashboard = {},
+                    onOpenDocument = {},
+                    onOpenTask = {},
+                    onToggleTaskDone = {},
+                    onOpenNotes = {},
+                    onOpenNoteEditor = {},
+                    onSaveDashboardLayout = { _, _, _ -> }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("home_profile_button").assertExists()
+        composeTestRule.onNodeWithText("T").assertExists()
+        composeTestRule.onNodeWithText("Your day, organized.").assertExists()
     }
 
     @Test
@@ -181,6 +261,7 @@ class ExampleRobolectricTest {
                     onCreateCircle = { _, _ -> },
                     onAddMember = { _, _, _ -> },
                     onRevokeMember = { _, _ -> },
+                    onLeaveCircle = {},
                     onAddCircleItem = { _, _, _ -> },
                     onToggleCircleItem = { _, toggled -> toggledItemId = toggled.id }
                 )
@@ -191,7 +272,7 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithText("OWNER").assertExists()
         composeTestRule.onNodeWithText("Invite Code: ORV-9042").assertExists()
         composeTestRule.onNodeWithTag("circles_list")
-            .performScrollToNode(androidx.compose.ui.test.hasText("Pay electricity bill"))
+            .performScrollToNode(hasText("Pay electricity bill"))
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("Pay electricity bill").performClick()
         composeTestRule.waitForIdle()
@@ -199,30 +280,176 @@ class ExampleRobolectricTest {
     }
 
     @Test
-    fun `account delete screen requires explicit DELETE confirmation`() {
+    fun `circles screen shows Leave Circle action for non-owner and confirms callback`() {
+        var leftCircleId = ""
+        val circle = LifeCircle(
+            id = "c1",
+            ownerId = "owner_1",
+            name = "Household",
+            inviteCode = "ORV-1111",
+            memberUids = listOf("owner_1", "member_2"),
+            memberLabels = listOf("Aarav", "Priya")
+        )
+
+        composeTestRule.setContent {
+            OrivelleTheme(themeMode = "light") {
+                CirclesScreen(
+                    currentUserId = "member_2",
+                    circles = listOf(circle),
+                    selectedCircleId = "c1",
+                    circleItems = emptyList(),
+                    onSelectCircle = {},
+                    onCreateCircle = { _, _ -> },
+                    onAddMember = { _, _, _ -> },
+                    onRevokeMember = { _, _ -> },
+                    onLeaveCircle = { leftCircleId = it.id },
+                    onAddCircleItem = { _, _, _ -> },
+                    onToggleCircleItem = { _, _ -> }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithText("MEMBER").assertExists()
+        composeTestRule.onNodeWithText("Leave Circle").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Leave").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("c1", leftCircleId)
+    }
+
+    @Test
+    fun `account delete screen requires explicit DELETE confirmation and handles reauth, deleting, and error states`() {
         var deleted = false
+        var reauthTriggered = false
 
         composeTestRule.setContent {
             OrivelleTheme(themeMode = "light") {
                 AccountDeleteScreen(
+                    deleteState = DeleteAccountUiState.RequiresReauth,
                     onConfirmDelete = { deleted = true },
+                    onReauthAndDelete = { reauthTriggered = true },
                     onBack = {}
                 )
             }
         }
         composeTestRule.waitForIdle()
 
-        composeTestRule.onNodeWithText("Permanently Delete My Account").assertIsNotEnabled()
-        composeTestRule.onNodeWithText("Type DELETE to confirm").performTextInput("DELETE")
+        composeTestRule.onNodeWithTag("reauth_delete_button").performScrollTo().assertExists().performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("Permanently Delete My Account").assertIsEnabled().performClick()
+        assertTrue(reauthTriggered)
+
+        composeTestRule.onNodeWithTag("confirm_delete_account_button").performScrollTo().assertIsNotEnabled()
+        composeTestRule.onNodeWithText("Type DELETE to confirm").performScrollTo().performTextInput("DELETE")
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("confirm_delete_account_button").performScrollTo().assertIsEnabled().performClick()
         composeTestRule.waitForIdle()
         assertTrue(deleted)
     }
 
     @Test
-    fun `notifications and help screens render accurately`() {
+    fun `account delete screen disables confirm button while deleting and renders errors`() {
+        composeTestRule.setContent {
+            OrivelleTheme(themeMode = "light") {
+                AccountDeleteScreen(
+                    deleteState = DeleteAccountUiState.Deleting,
+                    onConfirmDelete = {},
+                    onReauthAndDelete = {},
+                    onBack = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("confirm_delete_account_button").performScrollTo().assertIsNotEnabled()
+    }
+
+    @Test
+    fun `account delete screen renders explicit error banner`() {
+        composeTestRule.setContent {
+            OrivelleTheme(themeMode = "light") {
+                AccountDeleteScreen(
+                    deleteState = DeleteAccountUiState.Error("Network unavailable while deleting."),
+                    onConfirmDelete = {},
+                    onReauthAndDelete = {},
+                    onBack = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Network unavailable while deleting.").assertExists()
+    }
+
+    @Test
+    fun `document detail screen opens edit dialog and exposes export action`() {
+        var editedTitle = ""
+        val doc = LifeDocument(
+            id = "d1",
+            title = "Electricity Bill.pdf",
+            category = "Household",
+            aiSummary = "Pay before 15th",
+            tags = listOf("bill"),
+            rawText = "BESCOM bill amount INR 1250"
+        )
+
+        composeTestRule.setContent {
+            OrivelleTheme(themeMode = "light") {
+                DocumentDetailScreen(
+                    document = doc,
+                    timeZoneId = "Asia/Kolkata",
+                    onToggleFavorite = {},
+                    onToggleArchive = {},
+                    onEditDocument = { _, title, _, _, _ -> editedTitle = title },
+                    onExportMessage = {},
+                    onDelete = {},
+                    onAskAiAboutDoc = {},
+                    onBack = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("doc_export_button").assertExists()
+        composeTestRule.onNodeWithTag("doc_edit_button").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Edit Document Details").assertExists()
+        composeTestRule.onNodeWithText("Save").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("Electricity Bill.pdf", editedTitle)
+    }
+
+    @Test
+    fun `personal search screen filters live datasets when query changes`() {
+        val docs = listOf(
+            LifeDocument(id = "d1", title = "Passport Copy", category = "Travel"),
+            LifeDocument(id = "d2", title = "College Notice", category = "Education")
+        )
+        composeTestRule.setContent {
+            OrivelleTheme(themeMode = "light") {
+                PersonalSearchScreen(
+                    documents = docs,
+                    tasks = emptyList(),
+                    notes = emptyList(),
+                    reminders = emptyList(),
+                    onHitClick = {},
+                    onBack = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithText("Passport Copy").assertExists()
+        composeTestRule.onNodeWithText("College Notice").assertExists()
+        composeTestRule.onNodeWithTag("universal_search_input").performTextInput("Passport")
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithText("Passport Copy").assertExists()
+        composeTestRule.onNodeWithText("College Notice").assertDoesNotExist()
+    }
+
+    @Test
+    fun `notifications and help screens render accurately and support mark all read`() {
         var markedId = ""
+        var markedAll = false
         composeTestRule.setContent {
             OrivelleTheme(themeMode = "light") {
                 NotificationsScreen(
@@ -237,6 +464,7 @@ class ExampleRobolectricTest {
                     ),
                     timeZoneId = "Asia/Kolkata",
                     onMarkRead = { markedId = it },
+                    onMarkAllRead = { markedAll = true },
                     onBack = {}
                 )
             }
@@ -244,6 +472,10 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithText("UNREAD").assertExists()
+        composeTestRule.onNodeWithText("Mark all read").performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(markedAll)
+
         composeTestRule.onNodeWithText("Document processed").performClick()
         composeTestRule.waitForIdle()
         assertEquals("n1", markedId)

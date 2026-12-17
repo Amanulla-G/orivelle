@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -25,6 +27,8 @@ import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Search
@@ -53,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -282,11 +287,54 @@ fun DocumentDetailScreen(
     timeZoneId: String,
     onToggleFavorite: (LifeDocument) -> Unit,
     onToggleArchive: (LifeDocument) -> Unit,
+    onEditDocument: (docId: String, title: String, category: String, summary: String, tags: List<String>) -> Unit,
+    onExportMessage: (String) -> Unit,
     onDelete: (LifeDocument) -> Unit,
     onAskAiAboutDoc: (String) -> Unit,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showEditDialog by remember { mutableStateOf(false) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null && document != null) {
+            runCatching {
+                val content = buildString {
+                    appendLine("ORIVELLE Life Vault Document")
+                    appendLine("Title: ${document.title}")
+                    appendLine("Category: ${document.category}")
+                    appendLine("Source Type: ${document.sourceType.uppercase()}")
+                    if (document.sourceUrl.isNotBlank()) appendLine("Source URL: ${document.sourceUrl}")
+                    if (document.tags.isNotEmpty()) appendLine("Tags: ${document.tags.joinToString(", ")}")
+                    appendLine()
+                    if (document.aiSummary.isNotBlank()) {
+                        appendLine("=== AI Summary ===")
+                        appendLine(document.aiSummary)
+                        appendLine()
+                    }
+                    if (document.extractedDates.isNotEmpty()) {
+                        appendLine("=== Extracted Dates ===")
+                        document.extractedDates.forEach { appendLine("- $it") }
+                        appendLine()
+                    }
+                    if (document.rawText.isNotBlank()) {
+                        appendLine("=== Extracted Content ===")
+                        appendLine(document.rawText)
+                    }
+                }
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(content.toByteArray(Charsets.UTF_8))
+                } ?: error("Unable to open destination file")
+            }.onSuccess {
+                onExportMessage("Document saved to device storage")
+            }.onFailure { err ->
+                onExportMessage(err.localizedMessage ?: "Failed to save document")
+            }
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -295,6 +343,24 @@ fun DocumentDetailScreen(
                 onBack = onBack,
                 actions = {
                     if (document != null) {
+                        IconButton(
+                            onClick = { showEditDialog = true },
+                            modifier = Modifier.testTag("doc_edit_button")
+                        ) {
+                            Icon(Icons.Filled.Edit, contentDescription = "Edit document details")
+                        }
+                        IconButton(
+                            onClick = {
+                                val safeName = document.title
+                                    .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                                    .take(48)
+                                    .ifBlank { "orivelle_document" }
+                                exportLauncher.launch("$safeName.txt")
+                            },
+                            modifier = Modifier.testTag("doc_export_button")
+                        ) {
+                            Icon(Icons.Filled.Download, contentDescription = "Save document copy")
+                        }
                         IconButton(onClick = { onToggleFavorite(document) }) {
                             Icon(
                                 imageVector = if (document.favorite) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
@@ -354,6 +420,15 @@ fun DocumentDetailScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                    if (document.tags.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            document.tags.forEach { tag -> OrivellePillBadge(text = "#$tag") }
+                        }
                     }
                     if (document.sourceUrl.isNotBlank()) {
                         Spacer(modifier = Modifier.height(6.dp))
@@ -429,6 +504,76 @@ fun DocumentDetailScreen(
                 }
             }
         }
+    }
+
+    if (showEditDialog && document != null) {
+        var titleInput by remember(document) { mutableStateOf(document.title) }
+        var categoryInput by remember(document) { mutableStateOf(document.category) }
+        var tagsInput by remember(document) { mutableStateOf(document.tags.joinToString(", ")) }
+        var summaryInput by remember(document) { mutableStateOf(document.aiSummary) }
+
+        AlertDialog(
+            onDismissRequest = { showEditDialog = false },
+            title = { Text("Edit Document Details") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = titleInput,
+                        onValueChange = { titleInput = it },
+                        label = { Text("Title") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OrivelleCategories.defaultCategories.forEach { cat ->
+                            FilterChip(
+                                selected = categoryInput.equals(cat, ignoreCase = true),
+                                onClick = { categoryInput = cat },
+                                label = { Text(cat) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = tagsInput,
+                        onValueChange = { tagsInput = it },
+                        label = { Text("Tags (comma separated)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = summaryInput,
+                        onValueChange = { summaryInput = it },
+                        label = { Text("Summary") },
+                        minLines = 3,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val parsedTags = tagsInput.split(",")
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .distinct()
+                            .take(10)
+                        onEditDocument(
+                            document.id,
+                            titleInput,
+                            categoryInput.ifBlank { "Personal" },
+                            summaryInput,
+                            parsedTags
+                        )
+                        showEditDialog = false
+                    },
+                    enabled = titleInput.isNotBlank()
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 
     if (showDeleteConfirm && document != null) {
