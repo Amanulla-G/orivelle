@@ -1,0 +1,534 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL PRIMITIVES ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidTimestamp(val) {
+      return val is timestamp && val <= request.time;
+    }
+
+    function isValidStringList(val, maxItems) {
+      return val is list &&
+             val.size() <= maxItems &&
+             (val.size() == 0 || val[0] is string);
+    }
+
+    // --- VALIDATION BLUEPRINTS ---
+
+    function isValidUserProfile(data, userId) {
+      return data.userId == userId &&
+             isValidString(data.displayName, 1, 80) &&
+             (!('email' in data) || isValidString(data.email, 0, 150)) &&
+             (!('phoneNumber' in data) || isValidString(data.phoneNumber, 0, 20)) &&
+             data.language in ['en', 'en-IN', 'hi', 'te', 'ta', 'kn', 'ml'] &&
+             isValidString(data.timeZone, 1, 64) &&
+             data.themeMode in ['system', 'light', 'dark'] &&
+             data.planTier in ['free', 'premium', 'family'] &&
+             data.onboardingDone is bool &&
+             data.notifyTaskReminders is bool &&
+             data.notifyDeadlines is bool &&
+             data.notifyProcessing is bool &&
+             data.storageUsedBytes is int &&
+             data.storageUsedBytes >= 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLifeDocument(data, userId) {
+      return data.userId == userId &&
+             isValidString(data.title, 1, 160) &&
+             isValidString(data.category, 1, 40) &&
+             data.sourceType in ['pdf', 'image', 'camera', 'text', 'url', 'voice', 'note'] &&
+             isValidString(data.mimeType, 0, 80) &&
+             data.fileSizeBytes is int &&
+             data.fileSizeBytes >= 0 &&
+             isValidString(data.rawText, 0, 50000) &&
+             (!('sourceUrl' in data) || isValidString(data.sourceUrl, 0, 1000)) &&
+             (!('localFileUri' in data) || isValidString(data.localFileUri, 0, 500)) &&
+             (!('aiSummary' in data) || isValidString(data.aiSummary, 0, 4000)) &&
+             (!('detectedLanguage' in data) || isValidString(data.detectedLanguage, 0, 20)) &&
+             (!('aiConfidence' in data) || (data.aiConfidence is number && data.aiConfidence >= 0 && data.aiConfidence <= 1)) &&
+             data.processingStatus in ['pending', 'processing', 'completed', 'failed'] &&
+             isValidStringList(data.tags, 10) &&
+             data.favorite is bool &&
+             data.archived is bool &&
+             isValidStringList(data.extractedDates, 20) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidActionSuggestion(data, userId) {
+      return data.userId == userId &&
+             (!('documentId' in data) || isValidString(data.documentId, 0, 128)) &&
+             isValidString(data.documentTitle, 0, 160) &&
+             isValidString(data.title, 1, 160) &&
+             isValidString(data.description, 0, 1000) &&
+             data.actionType in ['task', 'reminder', 'calendar_event', 'document_prep', 'follow_up'] &&
+             isValidString(data.proposedDateLabel, 0, 60) &&
+             (!('proposedDueAtMillis' in data) || (data.proposedDueAtMillis is int && data.proposedDueAtMillis >= 0)) &&
+             data.priority in ['low', 'medium', 'high', 'urgent'] &&
+             data.confidence is number && data.confidence >= 0 && data.confidence <= 1 &&
+             data.status in ['pending', 'approved', 'rejected', 'saved'] &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLifeTask(data, userId) {
+      return data.userId == userId &&
+             isValidString(data.title, 1, 160) &&
+             isValidString(data.description, 0, 2000) &&
+             isValidString(data.category, 1, 40) &&
+             data.priority in ['low', 'medium', 'high', 'urgent'] &&
+             data.status in ['pending', 'in_progress', 'completed', 'archived'] &&
+             (!('dueDateMillis' in data) || (data.dueDateMillis is int && data.dueDateMillis >= 0)) &&
+             (!('dueDateLabel' in data) || isValidString(data.dueDateLabel, 0, 60)) &&
+             data.recurrence in ['none', 'daily', 'weekly', 'monthly'] &&
+             (!('sourceDocumentId' in data) || isValidString(data.sourceDocumentId, 0, 128)) &&
+             isValidStringList(data.checklist, 20) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLifeReminder(data, userId) {
+      return data.userId == userId &&
+             isValidString(data.title, 1, 160) &&
+             isValidString(data.message, 0, 500) &&
+             data.triggerAtMillis is int && data.triggerAtMillis >= 0 &&
+             isValidString(data.triggerDateLabel, 0, 60) &&
+             isValidString(data.category, 1, 40) &&
+             data.delivered is bool &&
+             data.enabled is bool &&
+             (!('sourceDocumentId' in data) || isValidString(data.sourceDocumentId, 0, 128)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLifeNote(data, userId) {
+      return data.userId == userId &&
+             isValidString(data.title, 1, 160) &&
+             isValidString(data.content, 0, 20000) &&
+             isValidString(data.category, 1, 40) &&
+             data.pinned is bool &&
+             isValidStringList(data.tags, 10) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAiConversation(data, userId) {
+      return data.userId == userId &&
+             isValidString(data.title, 1, 120) &&
+             isValidString(data.lastMessagePreview, 0, 300) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAiMessage(data, userId) {
+      return data.userId == userId &&
+             data.role in ['user', 'assistant'] &&
+             isValidString(data.text, 1, 20000) &&
+             isValidStringList(data.sourceDocTitles, 10) &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidAppNotification(data, userId) {
+      return data.userId == userId &&
+             isValidString(data.title, 1, 160) &&
+             isValidString(data.body, 0, 500) &&
+             data.kind in ['deadline', 'reminder', 'processing', 'circle', 'system'] &&
+             data.read is bool &&
+             (!('relatedId' in data) || isValidString(data.relatedId, 0, 128)) &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidLifeCircle(data) {
+      return isValidString(data.ownerId, 1, 128) &&
+             isValidString(data.name, 1, 80) &&
+             isValidString(data.description, 0, 300) &&
+             isValidString(data.inviteCode, 4, 24) &&
+             data.memberUids is list &&
+             data.memberUids.size() >= 1 &&
+             data.memberUids.size() <= 20 &&
+             data.memberUids[0] is string &&
+             data.ownerId in data.memberUids &&
+             isValidStringList(data.memberLabels, 20) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCircleItem(data, circleId) {
+      return data.circleId == circleId &&
+             isValidString(data.ownerId, 1, 128) &&
+             isValidString(data.createdByUid, 1, 128) &&
+             data.memberUids is list &&
+             data.memberUids.size() >= 1 &&
+             data.memberUids.size() <= 20 &&
+             data.memberUids[0] is string &&
+             isValidString(data.title, 1, 160) &&
+             isValidString(data.assignedToLabel, 0, 80) &&
+             data.completed is bool &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // --- USER PROFILE & PRIVATE SUBCOLLECTIONS ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isValidId(userId) &&
+                       isOwner(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'language', 'timeZone',
+                         'themeMode', 'planTier', 'onboardingDone',
+                         'notifyTaskReminders', 'notifyDeadlines', 'notifyProcessing',
+                         'storageUsedBytes', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'email', 'phoneNumber',
+                         'language', 'timeZone', 'themeMode', 'planTier',
+                         'onboardingDone', 'notifyTaskReminders', 'notifyDeadlines',
+                         'notifyProcessing', 'storageUsedBytes', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().planTier == 'free' &&
+                       isValidUserProfile(incoming(), userId);
+
+      allow update: if isValidId(userId) &&
+                       isOwner(userId) &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().planTier == existing().planTier &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'email', 'phoneNumber', 'language',
+                         'timeZone', 'themeMode', 'onboardingDone',
+                         'notifyTaskReminders', 'notifyDeadlines', 'notifyProcessing',
+                         'storageUsedBytes', 'updatedAt'
+                       ]);
+
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      match /documents/{documentId} {
+        allow get: if isValidId(documentId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isValidId(documentId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'title', 'category', 'sourceType', 'mimeType',
+                           'fileSizeBytes', 'rawText', 'processingStatus', 'tags',
+                           'favorite', 'archived', 'extractedDates', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'title', 'category', 'sourceType', 'mimeType',
+                           'fileSizeBytes', 'rawText', 'sourceUrl', 'localFileUri',
+                           'aiSummary', 'detectedLanguage', 'aiConfidence', 'processingStatus',
+                           'tags', 'favorite', 'archived', 'extractedDates', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidLifeDocument(incoming(), userId);
+
+        allow update: if isValidId(documentId) &&
+                         isOwner(userId) &&
+                         isValidLifeDocument(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'category', 'rawText', 'sourceUrl', 'localFileUri',
+                           'aiSummary', 'detectedLanguage', 'aiConfidence', 'processingStatus',
+                           'tags', 'favorite', 'archived', 'extractedDates', 'updatedAt'
+                         ]);
+
+        allow delete: if isValidId(documentId) && isOwner(userId);
+      }
+
+      match /suggestions/{suggestionId} {
+        allow get: if isValidId(suggestionId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isValidId(suggestionId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'documentTitle', 'title', 'description',
+                           'actionType', 'proposedDateLabel', 'priority',
+                           'confidence', 'status', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'documentId', 'documentTitle', 'title', 'description',
+                           'actionType', 'proposedDateLabel', 'proposedDueAtMillis',
+                           'priority', 'confidence', 'status', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidActionSuggestion(incoming(), userId);
+
+        allow update: if isValidId(suggestionId) &&
+                         isOwner(userId) &&
+                         isValidActionSuggestion(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         existing().status in ['pending', 'saved'] &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'description', 'proposedDateLabel',
+                           'proposedDueAtMillis', 'priority', 'status', 'updatedAt'
+                         ]);
+
+        allow delete: if isValidId(suggestionId) && isOwner(userId);
+      }
+
+      match /tasks/{taskId} {
+        allow get: if isValidId(taskId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isValidId(taskId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'title', 'description', 'category', 'priority',
+                           'status', 'recurrence', 'checklist', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'title', 'description', 'category', 'priority',
+                           'status', 'dueDateMillis', 'dueDateLabel', 'recurrence',
+                           'sourceDocumentId', 'checklist', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidLifeTask(incoming(), userId);
+
+        allow update: if isValidId(taskId) &&
+                         isOwner(userId) &&
+                         isValidLifeTask(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'description', 'category', 'priority', 'status',
+                           'dueDateMillis', 'dueDateLabel', 'recurrence', 'checklist', 'updatedAt'
+                         ]);
+
+        allow delete: if isValidId(taskId) && isOwner(userId);
+      }
+
+      match /reminders/{reminderId} {
+        allow get: if isValidId(reminderId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isValidId(reminderId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'title', 'message', 'triggerAtMillis',
+                           'triggerDateLabel', 'category', 'delivered', 'enabled',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'title', 'message', 'triggerAtMillis',
+                           'triggerDateLabel', 'category', 'delivered', 'enabled',
+                           'sourceDocumentId', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidLifeReminder(incoming(), userId);
+
+        allow update: if isValidId(reminderId) &&
+                         isOwner(userId) &&
+                         isValidLifeReminder(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'message', 'triggerAtMillis', 'triggerDateLabel',
+                           'category', 'delivered', 'enabled', 'updatedAt'
+                         ]);
+
+        allow delete: if isValidId(reminderId) && isOwner(userId);
+      }
+
+      match /notes/{noteId} {
+        allow get: if isValidId(noteId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isValidId(noteId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'title', 'content', 'category',
+                           'pinned', 'tags', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'title', 'content', 'category',
+                           'pinned', 'tags', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidLifeNote(incoming(), userId);
+
+        allow update: if isValidId(noteId) &&
+                         isOwner(userId) &&
+                         isValidLifeNote(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'content', 'category', 'pinned', 'tags', 'updatedAt'
+                         ]);
+
+        allow delete: if isValidId(noteId) && isOwner(userId);
+      }
+
+      match /conversations/{conversationId} {
+        allow get: if isValidId(conversationId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isValidId(conversationId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll(['userId', 'title', 'lastMessagePreview', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'title', 'lastMessagePreview', 'createdAt', 'updatedAt']) &&
+                         isValidAiConversation(incoming(), userId);
+
+        allow update: if isValidId(conversationId) &&
+                         isOwner(userId) &&
+                         isValidAiConversation(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'lastMessagePreview', 'updatedAt']);
+
+        allow delete: if isValidId(conversationId) && isOwner(userId);
+
+        match /messages/{messageId} {
+          allow get: if isValidId(conversationId) && isValidId(messageId) && isOwner(userId);
+          allow list: if isValidId(conversationId) && isOwner(userId);
+          allow create: if isValidId(conversationId) &&
+                           isValidId(messageId) &&
+                           isOwner(userId) &&
+                           incoming().keys().hasAll(['userId', 'role', 'text', 'sourceDocTitles', 'createdAt']) &&
+                           incoming().keys().hasOnly(['userId', 'role', 'text', 'sourceDocTitles', 'createdAt']) &&
+                           isValidAiMessage(incoming(), userId);
+          allow update: if false;
+          allow delete: if isValidId(conversationId) && isValidId(messageId) && isOwner(userId);
+        }
+      }
+
+      match /notifications/{notificationId} {
+        allow get: if isValidId(notificationId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isValidId(notificationId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll(['userId', 'title', 'body', 'kind', 'read', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'title', 'body', 'kind', 'read', 'relatedId', 'createdAt']) &&
+                         isValidAppNotification(incoming(), userId);
+
+        allow update: if isValidId(notificationId) &&
+                         isOwner(userId) &&
+                         isValidAppNotification(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+
+        allow delete: if isValidId(notificationId) && isOwner(userId);
+      }
+    }
+
+    // --- LIFE CIRCLES (SHARED COLLABORATION) ---
+    match /circles/{circleId} {
+      allow get: if isValidId(circleId) &&
+                    isSignedIn() &&
+                    request.auth.uid in existing().memberUids;
+
+      allow list: if isSignedIn() &&
+                     request.auth.uid in existing().memberUids;
+
+      allow create: if isValidId(circleId) &&
+                       isSignedIn() &&
+                       incoming().ownerId == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'ownerId', 'name', 'description', 'inviteCode',
+                         'memberUids', 'memberLabels', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'ownerId', 'name', 'description', 'inviteCode',
+                         'memberUids', 'memberLabels', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidLifeCircle(incoming());
+
+      allow update: if isValidId(circleId) &&
+                       isSignedIn() &&
+                       request.auth.uid in existing().memberUids &&
+                       isValidLifeCircle(incoming()) &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (request.auth.uid == existing().ownerId &&
+                          incoming().diff(existing()).affectedKeys().hasOnly([
+                            'name', 'description', 'memberUids', 'memberLabels', 'updatedAt'
+                          ])) ||
+                         (request.auth.uid != existing().ownerId &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) &&
+                          !(request.auth.uid in incoming().memberUids))
+                       );
+
+      allow delete: if isValidId(circleId) &&
+                       isSignedIn() &&
+                       request.auth.uid == existing().ownerId;
+
+      match /items/{itemId} {
+        allow get: if isValidId(circleId) &&
+                      isValidId(itemId) &&
+                      isSignedIn() &&
+                      request.auth.uid in existing().memberUids;
+
+        allow list: if isValidId(circleId) &&
+                       isSignedIn() &&
+                       request.auth.uid in existing().memberUids;
+
+        allow create: if isValidId(circleId) &&
+                         isValidId(itemId) &&
+                         isSignedIn() &&
+                         incoming().createdByUid == request.auth.uid &&
+                         request.auth.uid in incoming().memberUids &&
+                         exists(/databases/$(database)/documents/circles/$(circleId)) &&
+                         request.auth.uid in get(/databases/$(database)/documents/circles/$(circleId)).data.memberUids &&
+                         incoming().ownerId == get(/databases/$(database)/documents/circles/$(circleId)).data.ownerId &&
+                         incoming().keys().hasAll([
+                           'circleId', 'ownerId', 'createdByUid', 'memberUids',
+                           'title', 'assignedToLabel', 'completed', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'circleId', 'ownerId', 'createdByUid', 'memberUids',
+                           'title', 'assignedToLabel', 'completed', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidCircleItem(incoming(), circleId);
+
+        allow update: if isValidId(circleId) &&
+                         isValidId(itemId) &&
+                         isSignedIn() &&
+                         request.auth.uid in existing().memberUids &&
+                         isValidCircleItem(incoming(), circleId) &&
+                         incoming().circleId == existing().circleId &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().createdByUid == existing().createdByUid &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           (request.auth.uid in [existing().ownerId, existing().createdByUid] &&
+                            incoming().diff(existing()).affectedKeys().hasOnly([
+                              'title', 'assignedToLabel', 'completed', 'memberUids', 'updatedAt'
+                            ])) ||
+                           (incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'updatedAt']))
+                         );
+
+        allow delete: if isValidId(circleId) &&
+                         isValidId(itemId) &&
+                         isSignedIn() &&
+                         request.auth.uid in [existing().ownerId, existing().createdByUid];
+      }
+    }
+  }
+}

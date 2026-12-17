@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">ORIVELLE</string>
+    <string name="tagline">Everything connected. Nothing forgotten.</string>
+    <string name="sign_in_google">Continue with Google</string>
+    <string name="auth_subtitle">Your calm, intelligent personal life infrastructure. Capture documents, understand deadlines, and approve actions with confidence.</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_vault">Vault</string>
+    <string name="nav_planner">Planner</string>
+    <string name="nav_ai">Assistant</string>
+    <string name="nav_circles">Circles</string>
+    <string name="cd_app_logo">ORIVELLE emblem</string>
+    <string name="cd_welcome_hero">Connected life documents and timeline illustration</string>
+    <string name="cd_vault_empty">Empty vault illustration</string>
+    <string name="cd_notifications">Notifications</string>
+    <string name="cd_search">Universal Search</string>
+    <string name="cd_settings">Profile and Settings</string>
+    <string name="cd_capture">Quick Capture</string>
+    <string name="cd_back">Navigate back</string>
+</resources>

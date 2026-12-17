@@ -1,0 +1,6 @@
+{
+  "name": "ORIVELLE",
+  "description": "AI-powered Personal Life Infrastructure platform to capture documents, understand deadlines, organize tasks, and turn information into approved actions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

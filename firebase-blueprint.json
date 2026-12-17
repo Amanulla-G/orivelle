@@ -1,0 +1,251 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user profile, localization, timezone, notification, and plan preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Authenticated user UID" },
+        "displayName": { "type": "string", "description": "Display name" },
+        "email": { "type": "string", "description": "Email address" },
+        "phoneNumber": { "type": "string", "description": "Phone number (+91 or international)" },
+        "language": { "type": "string", "enum": ["en", "en-IN", "hi", "te", "ta", "kn", "ml"] },
+        "timeZone": { "type": "string", "description": "IANA timezone ID e.g. Asia/Kolkata" },
+        "themeMode": { "type": "string", "enum": ["system", "light", "dark"] },
+        "planTier": { "type": "string", "enum": ["free", "premium", "family"] },
+        "onboardingDone": { "type": "boolean" },
+        "notifyTaskReminders": { "type": "boolean" },
+        "notifyDeadlines": { "type": "boolean" },
+        "notifyProcessing": { "type": "boolean" },
+        "storageUsedBytes": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["userId", "displayName", "language", "timeZone", "themeMode", "planTier", "onboardingDone", "notifyTaskReminders", "notifyDeadlines", "notifyProcessing", "storageUsedBytes", "createdAt", "updatedAt"]
+    },
+    "LifeDocument": {
+      "title": "LifeDocument",
+      "description": "Captured document, note, link, or media item stored in Life Vault with AI extraction metadata.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "category": { "type": "string" },
+        "sourceType": { "type": "string", "enum": ["pdf", "image", "camera", "text", "url", "voice", "note"] },
+        "mimeType": { "type": "string" },
+        "fileSizeBytes": { "type": "integer" },
+        "rawText": { "type": "string" },
+        "sourceUrl": { "type": "string" },
+        "localFileUri": { "type": "string" },
+        "aiSummary": { "type": "string" },
+        "detectedLanguage": { "type": "string" },
+        "aiConfidence": { "type": "number" },
+        "processingStatus": { "type": "string", "enum": ["pending", "processing", "completed", "failed"] },
+        "tags": { "type": "array", "description": "Up to 10 tags" },
+        "favorite": { "type": "boolean" },
+        "archived": { "type": "boolean" },
+        "extractedDates": { "type": "array", "description": "Up to 20 extracted date labels" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "category", "sourceType", "mimeType", "fileSizeBytes", "rawText", "processingStatus", "tags", "favorite", "archived", "extractedDates", "createdAt", "updatedAt"]
+    },
+    "ActionSuggestion": {
+      "title": "ActionSuggestion",
+      "description": "AI-proposed action derived from a document awaiting explicit user approval.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "documentId": { "type": "string" },
+        "documentTitle": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "actionType": { "type": "string", "enum": ["task", "reminder", "calendar_event", "document_prep", "follow_up"] },
+        "proposedDateLabel": { "type": "string" },
+        "proposedDueAtMillis": { "type": "integer" },
+        "priority": { "type": "string", "enum": ["low", "medium", "high", "urgent"] },
+        "confidence": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "saved"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "documentTitle", "title", "description", "actionType", "proposedDateLabel", "priority", "confidence", "status", "createdAt", "updatedAt"]
+    },
+    "LifeTask": {
+      "title": "LifeTask",
+      "description": "User task or scheduled item in Life Planner with checklist items and recurrence.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "category": { "type": "string" },
+        "priority": { "type": "string", "enum": ["low", "medium", "high", "urgent"] },
+        "status": { "type": "string", "enum": ["pending", "in_progress", "completed", "archived"] },
+        "dueDateMillis": { "type": "integer" },
+        "dueDateLabel": { "type": "string" },
+        "recurrence": { "type": "string", "enum": ["none", "daily", "weekly", "monthly"] },
+        "sourceDocumentId": { "type": "string" },
+        "checklist": { "type": "array", "description": "Up to 20 checklist entries" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "description", "category", "priority", "status", "recurrence", "checklist", "createdAt", "updatedAt"]
+    },
+    "LifeReminder": {
+      "title": "LifeReminder",
+      "description": "Scheduled reminder for deadlines, appointments, and tasks.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "triggerAtMillis": { "type": "integer" },
+        "triggerDateLabel": { "type": "string" },
+        "category": { "type": "string" },
+        "delivered": { "type": "boolean" },
+        "enabled": { "type": "boolean" },
+        "sourceDocumentId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "message", "triggerAtMillis", "triggerDateLabel", "category", "delivered", "enabled", "createdAt", "updatedAt"]
+    },
+    "LifeNote": {
+      "title": "LifeNote",
+      "description": "Personal manual or organized note.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "category": { "type": "string" },
+        "pinned": { "type": "boolean" },
+        "tags": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "content", "category", "pinned", "tags", "createdAt", "updatedAt"]
+    },
+    "AiConversation": {
+      "title": "AiConversation",
+      "description": "Conversational AI session header.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "lastMessagePreview": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "lastMessagePreview", "createdAt", "updatedAt"]
+    },
+    "AiMessage": {
+      "title": "AiMessage",
+      "description": "Individual message inside an AI Assistant conversation with source citations.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "text": { "type": "string" },
+        "sourceDocTitles": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "role", "text", "sourceDocTitles", "createdAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "In-app notification entry for reminders, deadlines, and AI processing.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "kind": { "type": "string", "enum": ["deadline", "reminder", "processing", "circle", "system"] },
+        "read": { "type": "boolean" },
+        "relatedId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "body", "kind", "read", "createdAt"]
+    },
+    "LifeCircle": {
+      "title": "LifeCircle",
+      "description": "Shared family or collaborative circle with explicit member UIDs.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "inviteCode": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "memberLabels": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "description", "inviteCode", "memberUids", "memberLabels", "createdAt", "updatedAt"]
+    },
+    "CircleItem": {
+      "title": "CircleItem",
+      "description": "Shared task or list item inside a Life Circle with denormalized memberUids.",
+      "type": "object",
+      "properties": {
+        "circleId": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "createdByUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "title": { "type": "string" },
+        "assignedToLabel": { "type": "string" },
+        "completed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["circleId", "ownerId", "createdByUid", "memberUids", "title", "assignedToLabel", "completed", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated user profile and preferences."
+    },
+    "/users/{userId}/documents/{documentId}": {
+      "schema": { "$ref": "#/entities/LifeDocument" },
+      "description": "User's private Life Vault captured documents and extractions."
+    },
+    "/users/{userId}/suggestions/{suggestionId}": {
+      "schema": { "$ref": "#/entities/ActionSuggestion" },
+      "description": "AI-proposed actions awaiting user approval."
+    },
+    "/users/{userId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/LifeTask" },
+      "description": "User's Life Planner tasks and checklists."
+    },
+    "/users/{userId}/reminders/{reminderId}": {
+      "schema": { "$ref": "#/entities/LifeReminder" },
+      "description": "User's scheduled reminders."
+    },
+    "/users/{userId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/LifeNote" },
+      "description": "User's personal notes."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/AiConversation" },
+      "description": "User's AI assistant conversation threads."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/AiMessage" },
+      "description": "Messages inside an AI assistant conversation."
+    },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "User's in-app notification feed."
+    },
+    "/circles/{circleId}": {
+      "schema": { "$ref": "#/entities/LifeCircle" },
+      "description": "Collaborative Life Circles scoped to memberUids."
+    },
+    "/circles/{circleId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/CircleItem" },
+      "description": "Shared items inside a Life Circle with denormalized memberUids."
+    }
+  }
+}
