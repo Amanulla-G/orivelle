@@ -37,8 +37,8 @@
 
 | Asset | Required Size | Current Status |
 | :--- | :--- | :--- |
-| App Icon (Adaptive + Play Store 512x512) | 512 x 512 px PNG (32-bit, max 1024 KB) | Adaptive icon configured (`ic_launcher.xml`, `orivelle_icon_fg_1797516508493`); export clean 512x512 PNG for Play Console |
-| Feature Graphic | 1024 x 500 px PNG or JPEG | Generate clean banner with ORIVELLE wordmark + "Everything connected. Nothing forgotten." prior to upload |
+| App Icon (Adaptive + Play Store 512x512) | 512 x 512 px PNG (32-bit, max 1024 KB) | Adaptive icon configured (`ic_launcher.xml`, `orivelle_icon_fg_1797516508493`) and Play Console asset generated at `play-store/assets/orivelle_icon_512.png` (512x512, 209 KB) |
+| Feature Graphic | 1024 x 500 px PNG or JPEG | Generated at `play-store/assets/orivelle_feature_graphic_1024x500.png` (1024x500, 328 KB) |
 | Phone Screenshots | 2 to 8 images (min 320 px, max 3840 px, 16:9 or 9:16) | Capture from streaming/local device: Life Home, Universal Capture Preview, Approval Queue, Life Vault Detail, Life Planner Calendar, Life Circles |
 | Tablet Screenshots (Recommended) | 7-inch and 10-inch adaptive rail layout | ORIVELLE already adapts to `NavigationRail` at `>= 600.dp` |
 
@@ -120,5 +120,5 @@ jarsigner -verify -verbose -certs app/build/outputs/bundle/release/app-release.a
 - [ ] Host `privacy-policy.html` and `account-deletion.html` at public HTTPS URLs.
 - [ ] Add Release Upload Key + Play App Signing SHA-1 & SHA-256 to Firebase Console and confirm `default_web_client_id` / Google Sign-In works on a release APK/AAB test track.
 - [ ] Confirm Firebase App Check provider (`Recaptcha` or Play Integrity) is active for the `release` build in Firebase Console.
-- [ ] Upload screenshots (phone + 7"/10" tablet), 512x512 icon, and 1024x500 feature graphic to Google Play Console.
+- [ ] Capture phone + 7"/10" tablet screenshots on a real device/emulator and upload alongside `play-store/assets/orivelle_icon_512.png` and `play-store/assets/orivelle_feature_graphic_1024x500.png` to Google Play Console.
 - [ ] Deploy `./gradlew :app:bundleRelease` (signed) to **Internal Testing** track first and verify Google Sign-In, Capture + AI Summary, Approval Queue, Scheduled Reminder, Document Edit/Export, and Delete Account (including recent-login re-authentication) on a real Android device.

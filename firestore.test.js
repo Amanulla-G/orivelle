@@ -272,6 +272,28 @@ test("Tasks, Reminders, Notes, Conversations & Notifications: owner scoped and v
     })
   );
 
+  // Owner can edit reminder title, schedule, category, and reset delivered/enabled
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("reminders").doc("rem_1").update({
+      title: "Pay BESCOM & Water Bill",
+      message: "Updated amount",
+      triggerAtMillis: 1798086400000,
+      triggerDateLabel: "25 Dec 2026, 09:00 IST",
+      category: "Finance",
+      delivered: false,
+      enabled: true,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Cross-user reminder update denied
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("reminders").doc("rem_1").update({
+      title: "Tampered",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("notes").doc("note_1").set({
       userId: ALICE_UID,

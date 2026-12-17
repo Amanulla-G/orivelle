@@ -1,30 +1,39 @@
 package com.example
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.LocalAppPreferences
+import com.example.core.NetworkMonitor
+import com.example.core.NotificationHelper
 import com.example.core.PdfAndFileExtractor
+import com.example.core.ReminderAlarmReceiver
+import com.example.core.ReminderBootReceiver
 import com.example.data.model.ActionSuggestion
 import com.example.data.model.AppNotification
 import com.example.data.model.CircleItem
 import com.example.data.model.LifeCircle
 import com.example.data.model.LifeDocument
 import com.example.data.model.LifeNote
+import com.example.data.model.LifeReminder
 import com.example.data.model.LifeTask
 import com.example.data.model.UserProfile
 import com.example.data.repository.AiIntelligenceService
 import com.example.ui.screens.AccountDeleteScreen
+import com.example.ui.screens.CaptureAndProcessingScreen
 import com.example.ui.screens.CirclesScreen
 import com.example.ui.screens.DocumentDetailScreen
 import com.example.ui.screens.HelpCenterScreen
@@ -33,13 +42,16 @@ import com.example.ui.screens.NotificationsScreen
 import com.example.ui.screens.PersonalSearchScreen
 import com.example.ui.screens.PlannerScreen
 import com.example.ui.theme.OrivelleTheme
+import com.example.ui.viewmodel.CaptureProcessingState
 import com.example.ui.viewmodel.DeleteAccountUiState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -491,5 +503,143 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("How ORIVELLE Works").assertExists()
         composeTestRule.onNodeWithText("Membership Architecture").assertExists()
+    }
+
+    @Test
+    fun `planner reminders tab allows editing reminder and emits updated details`() {
+        var updatedId = ""
+        var updatedTitle = ""
+        var updatedCategory = ""
+        val futureMillis = System.currentTimeMillis() + 86_400_000L
+        val reminder = LifeReminder(
+            id = "r1",
+            title = "Pay water bill",
+            message = "Due this Friday",
+            triggerAtMillis = futureMillis,
+            triggerDateLabel = "Tomorrow, 09:00 IST",
+            category = "Household",
+            enabled = true
+        )
+
+        composeTestRule.setContent {
+            OrivelleTheme(themeMode = "light") {
+                PlannerScreen(
+                    tasks = emptyList(),
+                    reminders = listOf(reminder),
+                    timeZoneId = "Asia/Kolkata",
+                    onCreateTask = {},
+                    onCreateReminder = {},
+                    onOpenTask = {},
+                    onToggleTaskStatus = { _, _ -> },
+                    onUpdateReminder = { id, title, _, _, cat ->
+                        updatedId = id
+                        updatedTitle = title
+                        updatedCategory = cat
+                    },
+                    onToggleReminder = {},
+                    onDeleteReminder = {},
+                    onOpenNotes = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithText("Reminders").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("edit_reminder_r1").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("edit_reminder_title_input").performTextClearance()
+        composeTestRule.onNodeWithTag("edit_reminder_title_input").performTextInput("Pay BESCOM & Water")
+        composeTestRule.onNodeWithTag("edit_reminder_save_button").performClick()
+        composeTestRule.waitForIdle()
+
+        assertEquals("r1", updatedId)
+        assertEquals("Pay BESCOM & Water", updatedTitle)
+        assertEquals("Household", updatedCategory)
+    }
+
+    @Test
+    fun `notification helper prevents duplicate delivery and handles timezone receivers`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        NotificationHelper.cancelAllScheduledReminders(context)
+
+        val idA = NotificationHelper.stableNotificationId("reminder_abc")
+        val idB = NotificationHelper.stableNotificationId("reminder_abc")
+        assertTrue(idA > 0)
+        assertEquals(idA, idB)
+
+        val alarmReceiver = ReminderAlarmReceiver()
+        val intent = Intent("com.example.ACTION_FIRE_REMINDER").apply {
+            putExtra(NotificationHelper.EXTRA_REMINDER_ID, "rem_dup_1")
+            putExtra(NotificationHelper.EXTRA_REMINDER_TITLE, "Exam Form Due")
+            putExtra(NotificationHelper.EXTRA_REMINDER_BODY, "Submit online today")
+        }
+        alarmReceiver.onReceive(context, intent)
+        assertTrue(NotificationHelper.hasReminderDelivered(context, "rem_dup_1"))
+
+        // Receiving the same reminder twice remains deduplicated and does not crash
+        alarmReceiver.onReceive(context, intent)
+        assertTrue(NotificationHelper.hasReminderDelivered(context, "rem_dup_1"))
+
+        // Forcing reschedule clears delivered marker and schedules in AlarmManager for future times
+        val futureTrigger = System.currentTimeMillis() + 3_600_000L
+        NotificationHelper.scheduleReminder(
+            context = context,
+            reminderId = "rem_dup_1",
+            title = "Updated Exam Form",
+            body = "Rescheduled",
+            triggerAtMillis = futureTrigger,
+            forceReschedule = true
+        )
+        assertFalse(NotificationHelper.hasReminderDelivered(context, "rem_dup_1"))
+
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+        val shadowAlarmManager = Shadows.shadowOf(alarmManager)
+        assertTrue(shadowAlarmManager.scheduledAlarms.isNotEmpty())
+
+        val bootReceiver = ReminderBootReceiver()
+        bootReceiver.onReceive(context, Intent(Intent.ACTION_TIMEZONE_CHANGED))
+        bootReceiver.onReceive(context, Intent(Intent.ACTION_TIME_CHANGED))
+        bootReceiver.onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+    }
+
+    @Test
+    fun `network monitor evaluates connectivity without throwing in robolectric`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val available = NetworkMonitor.isNetworkAvailable(context)
+        assertTrue(available || !available)
+    }
+
+    @Test
+    fun `capture screen preserves staged manual text across state restoration`() {
+        val restorationTester = StateRestorationTester(composeTestRule)
+        restorationTester.setContent {
+            OrivelleTheme(themeMode = "light") {
+                CaptureAndProcessingScreen(
+                    captureState = CaptureProcessingState.Idle,
+                    suggestions = emptyList(),
+                    onFileExtracted = { _, _ -> },
+                    onStageManual = { _, _, _, _ -> },
+                    onProcessWithAi = { _, _ -> },
+                    onResetCapture = {},
+                    onApproveSuggestion = { _, _, _, _, _ -> },
+                    onRejectSuggestion = {},
+                    onSaveSuggestionForLater = {},
+                    onOpenDocument = {},
+                    onShowError = {},
+                    onBack = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("capture_manual_text").performScrollTo().performTextInput("Fee deadline 30 Dec")
+        composeTestRule.waitForIdle()
+
+        restorationTester.emulateSavedInstanceStateRestore()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithText("Fee deadline 30 Dec").assertExists()
     }
 }

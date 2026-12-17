@@ -580,6 +580,38 @@ class OrivelleRepository(
         }
     }
 
+    suspend fun updateReminder(
+        reminderId: String,
+        title: String,
+        message: String,
+        triggerAtMillis: Long,
+        triggerDateLabel: String,
+        category: String
+    ): Result<Unit> {
+        val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
+        val ref = userDoc(uid).collection("reminders").document(reminderId)
+        return try {
+            ref.update(
+                mapOf(
+                    "title" to title.trim().ifBlank { "Reminder" }.take(160),
+                    "message" to message.trim().take(500),
+                    "triggerAtMillis" to triggerAtMillis.coerceAtLeast(0L),
+                    "triggerDateLabel" to triggerDateLabel.take(60),
+                    "category" to category.trim().ifBlank { "Personal" }.take(40),
+                    "delivered" to false,
+                    "enabled" to true,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, ref.path)
+            Result.failure(e)
+        }
+    }
+
     suspend fun toggleReminder(reminderId: String, enabled: Boolean): Result<Unit> {
         val uid = auth.currentUser?.uid ?: return Result.failure(IllegalStateException("Not signed in"))
         val ref = userDoc(uid).collection("reminders").document(reminderId)

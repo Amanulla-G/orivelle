@@ -53,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,7 +92,7 @@ fun CaptureAndProcessingScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingCameraUriString by rememberSaveable { mutableStateOf<String?>(null) }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -116,7 +117,9 @@ fun CaptureAndProcessingScreen(
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success ->
-        val uri = pendingCameraUri
+        val uriStr = pendingCameraUriString
+        pendingCameraUriString = null
+        val uri = uriStr?.let { runCatching { Uri.parse(it) }.getOrNull() }
         if (success && uri != null) {
             val res = PdfAndFileExtractor.readUriMetadataAndExtract(context, uri, forceSourceType = "camera")
             if (res.isSuccess) onFileExtracted(res.getOrThrow(), uri.toString())
@@ -194,7 +197,7 @@ fun CaptureAndProcessingScreen(
                                 subtitle = "Scan paper",
                                 onClick = {
                                     val uri = PdfAndFileExtractor.createCameraCaptureUri(context)
-                                    pendingCameraUri = uri
+                                    pendingCameraUriString = uri.toString()
                                     cameraLauncher.launch(uri)
                                 },
                                 modifier = Modifier
@@ -205,9 +208,9 @@ fun CaptureAndProcessingScreen(
                     }
 
                     item {
-                        var manualTitle by remember { mutableStateOf("") }
-                        var manualText by remember { mutableStateOf("") }
-                        var manualUrl by remember { mutableStateOf("") }
+                        var manualTitle by rememberSaveable { mutableStateOf("") }
+                        var manualText by rememberSaveable { mutableStateOf("") }
+                        var manualUrl by rememberSaveable { mutableStateOf("") }
 
                         OrivelleCard {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -263,8 +266,8 @@ fun CaptureAndProcessingScreen(
 
                 is CaptureProcessingState.Staged -> {
                     item {
-                        var title by remember(captureState) { mutableStateOf(captureState.title) }
-                        var selectedCategory by remember { mutableStateOf("Auto") }
+                        var title by rememberSaveable(captureState.title) { mutableStateOf(captureState.title) }
+                        var selectedCategory by rememberSaveable { mutableStateOf("Auto") }
 
                         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                             if (captureState.duplicateWarning != null) {

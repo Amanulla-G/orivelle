@@ -31,10 +31,12 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.TaskAlt
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -55,11 +57,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -78,6 +83,7 @@ import com.example.ui.components.PriorityDot
 import java.util.Calendar
 import java.util.TimeZone
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PlannerScreen(
     tasks: List<LifeTask>,
@@ -87,12 +93,14 @@ fun PlannerScreen(
     onCreateReminder: () -> Unit,
     onOpenTask: (String) -> Unit,
     onToggleTaskStatus: (LifeTask, String) -> Unit,
+    onUpdateReminder: (reminderId: String, title: String, message: String, triggerAtMillis: Long, category: String) -> Unit = { _, _, _, _, _ -> },
     onToggleReminder: (LifeReminder) -> Unit,
     onDeleteReminder: (String) -> Unit,
     onOpenNotes: () -> Unit
 ) {
-    var viewTab by remember { mutableIntStateOf(0) } // 0=List, 1=Calendar, 2=Reminders
-    var statusFilter by remember { mutableStateOf("Active") }
+    var viewTab by rememberSaveable { mutableIntStateOf(0) } // 0=List, 1=Calendar, 2=Reminders
+    var statusFilter by rememberSaveable { mutableStateOf("Active") }
+    var editingReminder by remember { mutableStateOf<LifeReminder?>(null) }
 
     val filteredTasks = remember(tasks, statusFilter) {
         when (statusFilter) {
@@ -234,6 +242,12 @@ fun PlannerScreen(
                                         Text(rem.title, style = MaterialTheme.typography.titleSmall)
                                         Text(rem.triggerDateLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
+                                    IconButton(
+                                        onClick = { editingReminder = rem },
+                                        modifier = Modifier.testTag("edit_reminder_${rem.id}")
+                                    ) {
+                                        Icon(Icons.Filled.Edit, contentDescription = "Edit reminder")
+                                    }
                                     Switch(
                                         checked = rem.enabled,
                                         onCheckedChange = { onToggleReminder(rem) }
@@ -250,6 +264,77 @@ fun PlannerScreen(
 
             item { Spacer(modifier = Modifier.height(72.dp)) }
         }
+    }
+
+    val remToEdit = editingReminder
+    if (remToEdit != null) {
+        var titleInput by remember(remToEdit.id) { mutableStateOf(remToEdit.title) }
+        var messageInput by remember(remToEdit.id) { mutableStateOf(remToEdit.message) }
+        var categoryInput by remember(remToEdit.id) { mutableStateOf(remToEdit.category.ifBlank { "Personal" }) }
+        var offsetHours by remember(remToEdit.id) { mutableIntStateOf(0) } // 0 = keep current schedule
+
+        AlertDialog(
+            onDismissRequest = { editingReminder = null },
+            title = { Text("Edit Reminder") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = titleInput,
+                        onValueChange = { titleInput = it },
+                        label = { Text("Reminder Title") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("edit_reminder_title_input")
+                    )
+                    OutlinedTextField(
+                        value = messageInput,
+                        onValueChange = { messageInput = it },
+                        label = { Text("Notes / Details") },
+                        minLines = 2,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("Reschedule", style = MaterialTheme.typography.labelMedium)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(0 to "Keep current", 1 to "In 1 hour", 24 to "Tomorrow", 72 to "In 3 days", 168 to "Next week").forEach { (hrs, lbl) ->
+                            FilterChip(
+                                selected = offsetHours == hrs,
+                                onClick = { offsetHours = hrs },
+                                label = { Text(lbl) }
+                            )
+                        }
+                    }
+                    Text("Category", style = MaterialTheme.typography.labelMedium)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OrivelleCategories.defaultCategories.forEach { cat ->
+                            FilterChip(
+                                selected = categoryInput == cat,
+                                onClick = { categoryInput = cat },
+                                label = { Text(cat) }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val nextTrigger = if (offsetHours == 0) {
+                            remToEdit.triggerAtMillis
+                        } else {
+                            System.currentTimeMillis() + offsetHours * 3_600_000L
+                        }
+                        onUpdateReminder(remToEdit.id, titleInput, messageInput, nextTrigger, categoryInput)
+                        editingReminder = null
+                    },
+                    enabled = titleInput.isNotBlank(),
+                    modifier = Modifier.testTag("edit_reminder_save_button")
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingReminder = null }) { Text("Cancel") }
+            }
+        )
     }
 }
 
@@ -406,6 +491,9 @@ private fun MonthlyCalendarCard(
                                     .padding(2.dp)
                                     .clip(CircleShape)
                                     .background(if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface)
+                                    .semantics {
+                                        contentDescription = "Day $dayNum${if (hasEvent) ", has scheduled items" else ""}"
+                                    }
                                     .clickable { selectedDay = dayNum },
                                 contentAlignment = Alignment.Center
                             ) {
@@ -473,14 +561,14 @@ fun TaskCreateScreen(
     onSave: (title: String, desc: String, category: String, priority: String, dueMillis: Long?, dueLabel: String, recurrence: String, checklist: List<String>) -> Unit,
     onBack: () -> Unit
 ) {
-    var title by remember { mutableStateOf("") }
-    var desc by remember { mutableStateOf("") }
-    var category by remember { mutableStateOf("Personal") }
-    var priority by remember { mutableStateOf("medium") }
-    var recurrence by remember { mutableStateOf("none") }
-    var dueLabel by remember { mutableStateOf("") }
-    var checklistInput by remember { mutableStateOf("") }
-    var checklist by remember { mutableStateOf<List<String>>(emptyList()) }
+    var title by rememberSaveable { mutableStateOf("") }
+    var desc by rememberSaveable { mutableStateOf("") }
+    var category by rememberSaveable { mutableStateOf("Personal") }
+    var priority by rememberSaveable { mutableStateOf("medium") }
+    var recurrence by rememberSaveable { mutableStateOf("none") }
+    var dueLabel by rememberSaveable { mutableStateOf("") }
+    var checklistInput by rememberSaveable { mutableStateOf("") }
+    var checklist by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
 
     Scaffold(
         topBar = { OrivelleSubpageTopBar(title = "New Task", onBack = onBack) },
@@ -723,10 +811,10 @@ fun ReminderCreateScreen(
     onSave: (title: String, message: String, triggerAtMillis: Long, category: String) -> Unit,
     onBack: () -> Unit
 ) {
-    var title by remember { mutableStateOf("") }
-    var message by remember { mutableStateOf("") }
-    var category by remember { mutableStateOf("Personal") }
-    var offsetHours by remember { mutableIntStateOf(24) }
+    var title by rememberSaveable { mutableStateOf("") }
+    var message by rememberSaveable { mutableStateOf("") }
+    var category by rememberSaveable { mutableStateOf("Personal") }
+    var offsetHours by rememberSaveable { mutableIntStateOf(24) }
 
     Scaffold(
         topBar = { OrivelleSubpageTopBar(title = "New Reminder", onBack = onBack) },
@@ -865,10 +953,10 @@ fun NoteEditorScreen(
     onSave: (noteId: String, title: String, content: String, category: String, pinned: Boolean) -> Unit,
     onBack: () -> Unit
 ) {
-    var title by remember(existingNote) { mutableStateOf(existingNote?.title ?: "") }
-    var content by remember(existingNote) { mutableStateOf(existingNote?.content ?: "") }
-    var category by remember(existingNote) { mutableStateOf(existingNote?.category ?: "Personal") }
-    var pinned by remember(existingNote) { mutableStateOf(existingNote?.pinned ?: false) }
+    var title by rememberSaveable(existingNote?.id) { mutableStateOf(existingNote?.title ?: "") }
+    var content by rememberSaveable(existingNote?.id) { mutableStateOf(existingNote?.content ?: "") }
+    var category by rememberSaveable(existingNote?.id) { mutableStateOf(existingNote?.category ?: "Personal") }
+    var pinned by rememberSaveable(existingNote?.id) { mutableStateOf(existingNote?.pinned ?: false) }
 
     Scaffold(
         topBar = {

@@ -37,6 +37,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -46,13 +47,16 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -69,6 +73,7 @@ import androidx.navigation.navArgument
 import com.example.R
 import com.example.core.PdfAndFileExtractor
 import com.example.core.PreferencesStore
+import com.example.core.rememberIsOnline
 import com.example.core.signOutUser
 import com.example.data.model.UiState
 import com.example.data.repository.AiIntelligenceService
@@ -238,10 +243,17 @@ private fun AuthenticatedOrivelleShell(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
     val snackbarHostState = remember { SnackbarHostState() }
-    var pendingAiPrompt by remember { mutableStateOf<String?>(null) }
-    var showOnboardingPermissions by remember { mutableStateOf(false) }
+    val isOnline by rememberIsOnline()
+    var pendingAiPrompt by rememberSaveable { mutableStateOf<String?>(null) }
+    var showOnboardingPermissions by rememberSaveable { mutableStateOf(false) }
 
     val isMainShellReady = profileState is UiState.Success && (profile?.onboardingDone == true)
+
+    LaunchedEffect(reminders, profile?.notifyTaskReminders, isMainShellReady) {
+        if (isMainShellReady) {
+            vm.reconcileDeviceReminders(context)
+        }
+    }
 
     LaunchedEffect(snackbarMessage) {
         val msg = snackbarMessage
@@ -260,7 +272,7 @@ private fun AuthenticatedOrivelleShell(
                 launchSingleTop = true
             }
         } else if (!sharedIntentUriString.isNullOrBlank()) {
-            val uri = android.net.Uri.parse(sharedIntentUriString)
+            val uri = sharedIntentUriString.toUri()
             val res = PdfAndFileExtractor.readUriMetadataAndExtract(context, uri)
             if (res.isSuccess) {
                 vm.stageExtractedPayload(res.getOrThrow(), sharedIntentUriString)
@@ -415,11 +427,40 @@ private fun AuthenticatedOrivelleShell(
                     }
                 }
 
-                NavHost(
-                    navController = navController,
-                    startDestination = OrivelleRoutes.HOME,
-                    modifier = Modifier.weight(1f)
-                ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    if (!isOnline) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("offline_status_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.CloudOff,
+                                    contentDescription = "Offline status",
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                                Text(
+                                    text = "Offline mode • Saved Vault items remain available; AI & cloud sync resume online.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
+                                )
+                            }
+                        }
+                    }
+
+                    NavHost(
+                        navController = navController,
+                        startDestination = OrivelleRoutes.HOME,
+                        modifier = Modifier.weight(1f)
+                    ) {
                     composable(OrivelleRoutes.HOME) {
                         HomeDashboardScreen(
                             profile = profile,
@@ -479,6 +520,7 @@ private fun AuthenticatedOrivelleShell(
                             onCreateReminder = { navController.navigate(OrivelleRoutes.REMINDER_CREATE) },
                             onOpenTask = { id -> navController.navigate(OrivelleRoutes.taskDetail(id)) },
                             onToggleTaskStatus = { t, st -> vm.updateTaskStatus(t, st) },
+                            onUpdateReminder = { id, t, m, trig, cat -> vm.updateReminder(context, id, t, m, trig, cat) },
                             onToggleReminder = { vm.toggleReminder(context, it) },
                             onDeleteReminder = { vm.deleteReminder(context, it) },
                             onOpenNotes = { navController.navigate(OrivelleRoutes.NOTES) }
@@ -492,7 +534,7 @@ private fun AuthenticatedOrivelleShell(
                             conversations = conversations,
                             initialPrompt = pendingAiPrompt,
                             onClearInitialPrompt = { pendingAiPrompt = null },
-                            onSendMessage = { vm.sendAssistantMessage(it) },
+                            onSendMessage = { vm.sendAssistantMessage(it, isOnline = isOnline) },
                             onSelectConversation = { vm.selectConversation(it) },
                             onNewConversation = { vm.startNewConversation() },
                             onDeleteConversation = { vm.deleteConversation(it) }
@@ -709,6 +751,7 @@ private fun AuthenticatedOrivelleShell(
                             }
                         )
                     }
+                }
                 }
             }
         }

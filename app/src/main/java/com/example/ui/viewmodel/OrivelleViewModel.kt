@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.core.DateTimeUtils
 import com.example.core.ExtractedFilePayload
 import com.example.core.LocalAppPreferences
+import com.example.core.NetworkMonitor
 import com.example.core.NotificationHelper
 import com.example.core.PreferencesStore
 import com.example.core.ReauthResult
@@ -401,6 +402,12 @@ class OrivelleViewModel(
         customCategory: String
     ) {
         val staged = _captureState.value as? CaptureProcessingState.Staged ?: return
+        if (!NetworkMonitor.isNetworkAvailable(context)) {
+            _captureState.value = CaptureProcessingState.Error(
+                "You are currently offline. Connect to the internet to run AI document analysis."
+            )
+            return
+        }
         val langCode = (profileState.value as? UiState.Success)?.data?.language ?: localPrefs.value.language
         val tz = (profileState.value as? UiState.Success)?.data?.timeZone ?: localPrefs.value.timeZone
 
@@ -495,7 +502,7 @@ class OrivelleViewModel(
                 )
                 NotificationHelper.postLocalNotification(
                     context = context,
-                    id = savedDocId.hashCode(),
+                    id = NotificationHelper.stableNotificationId(savedDocId),
                     title = "ORIVELLE: $finalTitle ready",
                     body = "Review summary & ${suggestionModels.size} suggested action(s).",
                     targetRoute = NotificationHelper.ROUTE_PLANNER
@@ -718,6 +725,52 @@ class OrivelleViewModel(
         }
     }
 
+    fun updateReminder(
+        context: Context,
+        reminderId: String,
+        title: String,
+        message: String,
+        triggerAtMillis: Long,
+        category: String
+    ) {
+        val tz = (profileState.value as? UiState.Success)?.data?.timeZone ?: localPrefs.value.timeZone
+        val label = DateTimeUtils.formatDateTime(triggerAtMillis, tz)
+        val notifyEnabled = (profileState.value as? UiState.Success)?.data?.notifyTaskReminders ?: true
+        viewModelScope.launch {
+            val res = repo.updateReminder(
+                reminderId = reminderId,
+                title = title,
+                message = message,
+                triggerAtMillis = triggerAtMillis,
+                triggerDateLabel = label,
+                category = category
+            )
+            if (res.isSuccess) {
+                if (notifyEnabled) {
+                    NotificationHelper.scheduleReminder(
+                        context = context,
+                        reminderId = reminderId,
+                        title = title,
+                        body = message.ifBlank { "Scheduled for $label" },
+                        triggerAtMillis = triggerAtMillis,
+                        forceReschedule = true
+                    )
+                } else {
+                    NotificationHelper.cancelReminder(context, reminderId)
+                }
+                _snackbarMessage.value = "Reminder updated for $label"
+            } else {
+                _snackbarMessage.value = res.exceptionOrNull()?.localizedMessage ?: "Failed to update reminder"
+            }
+        }
+    }
+
+    fun reconcileDeviceReminders(context: Context) {
+        val rems = (remindersState.value as? UiState.Success)?.data ?: return
+        val notifyEnabled = (profileState.value as? UiState.Success)?.data?.notifyTaskReminders ?: true
+        NotificationHelper.reconcileReminders(context, rems, notifyEnabled)
+    }
+
     fun toggleReminder(context: Context, reminder: LifeReminder) {
         val nextEnabled = !reminder.enabled
         viewModelScope.launch {
@@ -729,7 +782,8 @@ class OrivelleViewModel(
                         reminderId = reminder.id,
                         title = reminder.title,
                         body = reminder.message.ifBlank { "Scheduled for ${reminder.triggerDateLabel}" },
-                        triggerAtMillis = reminder.triggerAtMillis
+                        triggerAtMillis = reminder.triggerAtMillis,
+                        forceReschedule = true
                     )
                 } else {
                     NotificationHelper.cancelReminder(context, reminder.id)
@@ -787,9 +841,15 @@ class OrivelleViewModel(
         }
     }
 
-    fun sendAssistantMessage(query: String) {
+    fun sendAssistantMessage(query: String, isOnline: Boolean = true) {
         val cleanQuery = query.trim()
         if (cleanQuery.isBlank() || _chatState.value.isStreaming) return
+        if (!isOnline) {
+            _chatState.value = _chatState.value.copy(
+                error = "You are offline. ORIVELLE Assistant requires an internet connection to answer from your Vault."
+            )
+            return
+        }
 
         val docs = (documentsState.value as? UiState.Success)?.data.orEmpty()
         val tasks = (tasksState.value as? UiState.Success)?.data.orEmpty()
